@@ -23,7 +23,7 @@
     "update:nix-hashes": "deno task nix:update",
     "nix:check": "bash scripts/nix-check.sh",
     "nix:update": "bash scripts/nix-update-hashes.sh",
-    "scan": "deno run --allow-env --allow-sys --allow-write --allow-read --allow-run --deny-net npm:aislop scan"
+    "scan": "deno run --no-lock --allow-env --allow-sys --allow-write --allow-read --allow-run --deny-net npm:aislop@0.18.1 scan"
   },
   "permissions": {
     "default": {
@@ -42,7 +42,7 @@
   },
   "imports": {
     "@bradenmacdonald/s3-lite-client": "jsr:@bradenmacdonald/s3-lite-client@^0.9.5",
-    "@hono/hono": "jsr:@hono/hono@^4.12.7",
+    "@hono/hono": "jsr:@hono/hono@^4.13.13",
     "@libsql/client": "npm:@libsql/client@^0.17.0",
     "@std/assert": "jsr:@std/assert@1",
     "@std/media-types": "jsr:@std/media-types@^1.1.0",
@@ -57,8 +57,8 @@
     "applesauce-relay": "npm:applesauce-relay@^6.2.0",
     "rxjs": "npm:rxjs@^7.8.0",
     "nostr-tools": "npm:nostr-tools@^2.23.3",
-    "sharp": "npm:sharp@^0.35.3",
-    "file-type": "npm:file-type@^19.6.0",
+    "sharp": "npm:sharp@^0.35.5",
+    "file-type": "npm:file-type@^22.2.0",
     "zod": "npm:zod@^4.3.6"
   },
   "exclude": ["src/landing/client"]

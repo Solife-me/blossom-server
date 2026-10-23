@@ -6,9 +6,44 @@
 let
   inherit (pkgs) lib;
 
+  # The pinned nixpkgs revision currently provides Deno 2.9.4. Use the
+  # upstream 2.9.8 binary until nixpkgs catches up; 2.9.8 is the first release
+  # that distrusts the compromised eMudhra intermediates (CVE-2026-111943).
+  denoPatched = pkgs.stdenvNoCC.mkDerivation {
+    pname = "deno";
+    version = "2.9.8";
+
+    src = pkgs.fetchurl {
+      url = "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip";
+      sha256 = "sha256-6JCXW8JUmAe7zAtYT/r9pyzHyTNJ3ZnIBIPdeE9sRgk=";
+    };
+
+    nativeBuildInputs = [
+      pkgs.autoPatchelfHook
+      pkgs.unzip
+    ];
+    buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+
+    sourceRoot = ".";
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 deno "$out/bin/deno"
+      runHook postInstall
+    '';
+
+    meta = {
+      description = "Secure runtime for Blossom Server";
+      homepage = "https://deno.com";
+      license = lib.licenses.mit;
+      mainProgram = "deno";
+      platforms = [ "x86_64-linux" ];
+    };
+  };
+
   clientBundle = pkgs.buildDenoBundle {
     pname = "blossom-server-client";
     inherit version src;
+    deno = denoPatched;
 
     configFile = "src/landing/client/deno.json";
     lockFile = "src/landing/client/deno.lock";
@@ -20,7 +55,7 @@ let
       "--platform=browser"
     ];
 
-    hash = "sha256-f6m9WuXk0BFxstULgQHyAdWPPGv7uvYHXqEfFAEnXqY=";
+    hash = "sha256-Ke0Ml/1j5Az8P3QFlOZr7mgNXUud3ajYCm3fU4JIBZE=";
   };
 
   styles = pkgs.runCommand "blossom-server-styles-${version}.css" {
@@ -37,9 +72,10 @@ let
   blossom-server = pkgs.buildDenoApplication {
     pname = "blossom-server";
     inherit version src;
+    deno = denoPatched;
 
     entrypoint = "main.ts";
-    denoDepsHash = "sha256-LaV+xImSqlEx0YZKOEIse0/LHHDdNauLGgR9VtTpzzs=";
+    denoDepsHash = "sha256-zfCSFK/ShfjcRX4s8CzxYCfkKYQhNBweGKg9V0/JfhQ=";
     runtimeInputs = [ pkgs.ffmpeg ];
     runFlags = [
       "-P"
@@ -61,6 +97,7 @@ let
 in
 {
   default = blossom-server;
+  deno = denoPatched;
   inherit blossom-server clientBundle styles;
   denoDeps = blossom-server.denoDeps;
 }

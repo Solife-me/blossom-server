@@ -1,9 +1,11 @@
 import { mimeToExt } from "./mime.ts";
 
 const ENCODED_SEPARATOR_RE = /%(?:25)*(?:2f|5c)/i;
-const MAX_STATIC_PATH_CODE_POINTS = 2_048;
+// Keep the request path below the lowest common PATH_MAX (1024 on macOS),
+// leaving room for the absolute public-directory prefix added by serveStatic.
+const MAX_STATIC_PATH_CODE_POINTS = 768;
 const MAX_STATIC_SEGMENT_CODE_POINTS = 255;
-const MAX_STATIC_PATH_BYTES = 2_048;
+const MAX_STATIC_PATH_BYTES = 768;
 const MAX_STATIC_SEGMENT_BYTES = 255;
 const UTF8_ENCODER = new TextEncoder();
 

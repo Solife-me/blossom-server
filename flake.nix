@@ -41,6 +41,7 @@
           ./deno.lock
           ./tailwind.config.js
           ./src
+          ./public/admin.js
           ./public/favicon.ico
         ];
       };
@@ -82,10 +83,10 @@
       );
 
       devShells = forAllSystems (
-        _system: pkgs: {
+        system: pkgs: {
           default = pkgs.mkShell {
             packages = [
-              pkgs.deno
+              self.packages.${system}.deno
             ]
             ++ [ pkgs.ffmpeg ];
 

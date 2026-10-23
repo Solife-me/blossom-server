@@ -1,24 +1,5 @@
 import type { Child, FC } from "@hono/hono/jsx";
 
-// Shared inline JS helpers: confirm → fetch → reload for action buttons.
-// Defined once in the layout head, used across all admin pages.
-const ACTION_SCRIPT = `
-async function adminAction(url, method, msg) {
-  if (!confirm(msg)) return;
-  try {
-    const res = await fetch(url, { method });
-    if (res.ok) {
-      location.reload();
-    } else {
-      const body = await res.json().catch(() => ({}));
-      alert('Error ' + res.status + (body.error ? ': ' + body.error : ''));
-    }
-  } catch (e) {
-    alert('Request failed: ' + e.message);
-  }
-}
-`;
-
 interface LayoutProps {
   title: string;
   section: "blobs" | "users" | "rules" | "reports";
@@ -39,8 +20,7 @@ export const AdminLayout: FC<LayoutProps> = ({ title, section, children }) => (
       <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <title>{title} — Blossom Admin</title>
       <link rel="stylesheet" href="/styles.css" />
-      {/* deno-fmt-ignore */}
-      <script dangerouslySetInnerHTML={{ __html: ACTION_SCRIPT }} />
+      <script src="/admin.js" defer />
     </head>
     <body class="bg-gray-950 text-gray-100 min-h-screen antialiased">
       <div class="flex min-h-screen">

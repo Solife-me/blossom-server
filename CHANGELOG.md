@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Patch Changes
+
+- Pin Docker and Nix builds to Deno 2.9.8, which distrusts the compromised eMudhra certificate intermediates, and explicitly install the current Debian CA
+  bundle in the container image.
+- Update Hono, `file-type`, and `sharp` to patched releases for recent middleware-bypass, malformed-media denial-of-service, and native image-decoder
+  vulnerabilities.
+- Build landing-page assets in an isolated Docker stage so Tailwind and its build-only dependency tree are excluded from the production image.
+- Serve the admin action helper as a static script instead of injecting raw inline JavaScript into admin pages.
+- Cap static-asset request paths below the lowest common filesystem path limit so patched static middleware cannot be driven into platform-specific path errors.
+
 ## 6.4.1 - 2026-10-06
 
 ### Patch Changes
