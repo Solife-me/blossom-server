@@ -55,7 +55,7 @@ let
       "--platform=browser"
     ];
 
-    hash = "sha256-Ke0Ml/1j5Az8P3QFlOZr7mgNXUud3ajYCm3fU4JIBZE=";
+    hash = "sha256-8m3nRiiQrTPI9h1x2n7qFdTgJE4Q0rtr6vsYmqljaiA=";
   };
 
   styles = pkgs.runCommand "blossom-server-styles-${version}.css" {
