@@ -6,17 +6,6 @@ interface RulesPageProps {
   config: Config;
 }
 
-function ruleTypeColor(type: string): string {
-  switch (type) {
-    case "allow":
-      return "green";
-    case "deny":
-      return "red";
-    default:
-      return "gray";
-  }
-}
-
 const PubkeyList: FC<{ pubkeys?: string[] }> = ({ pubkeys }) => {
   if (!pubkeys || pubkeys.length === 0) {
     return <span class="text-gray-600">all</span>;
@@ -53,7 +42,6 @@ export const RulesPage: FC<RulesPageProps> = ({ config }) => {
           <Thead>
             <tr>
               <Th>#</Th>
-              <Th>Type</Th>
               <Th>MIME Pattern</Th>
               <Th>Pubkeys</Th>
               <Th>Expiration</Th>
@@ -62,31 +50,19 @@ export const RulesPage: FC<RulesPageProps> = ({ config }) => {
           <Tbody>
             {rules.map((rule, idx) => (
               <tr key={idx} class="hover:bg-gray-900 transition-colors">
-                <Td>
+                <Td label="#">
                   <span class="text-gray-500 font-mono text-xs">
                     {idx + 1}
                   </span>
                 </Td>
-                <Td>
-                  <Badge color={ruleTypeColor(rule.type)}>{rule.type}</Badge>
-                </Td>
-                <Td mono>
+                <Td label="MIME Pattern" mono>
                   <span class="text-gray-200">{rule.type}</span>
                 </Td>
-                <Td>
+                <Td label="Pubkeys">
                   <PubkeyList pubkeys={rule.pubkeys} />
                 </Td>
-                <Td>
+                <Td label="Expiration">
                   <Badge color="yellow">{rule.expiration}</Badge>
-                </Td>
-                <Td>
-                  <span class="text-gray-600">—</span>
-                </Td>
-                <Td>
-                  <PubkeyList pubkeys={rule.pubkeys} />
-                </Td>
-                <Td>
-                  {rule.expiration ? <Badge color="yellow">{rule.expiration}</Badge> : <span class="text-gray-600">—</span>}
                 </Td>
               </tr>
             ))}
@@ -95,11 +71,11 @@ export const RulesPage: FC<RulesPageProps> = ({ config }) => {
       )}
 
       {/* Global settings */}
-      <div class="mt-6 bg-gray-900 border border-gray-800 rounded-lg p-5">
+      <div class="mt-6 bg-gray-900 border border-gray-800 rounded-lg p-4 sm:p-5">
         <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider mb-3">
           Global Storage Settings
         </h2>
-        <dl class="grid grid-cols-2 gap-4 text-sm">
+        <dl class="grid grid-cols-1 gap-4 text-sm sm:grid-cols-2">
           <div>
             <dt class="text-xs text-gray-500 mb-1">Remove when no owners</dt>
             <dd>

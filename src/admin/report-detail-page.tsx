@@ -59,7 +59,7 @@ export const ReportDetailPage: FC<ReportDetailPageProps> = async (
 
       <PageHeader title={`Report #${report.id}`} />
 
-      <div class="bg-gray-900 border border-gray-800 rounded-lg p-5 space-y-4 max-w-2xl">
+      <div class="bg-gray-900 border border-gray-800 rounded-lg p-4 space-y-4 max-w-2xl sm:p-5">
         <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">
           Details
         </h2>

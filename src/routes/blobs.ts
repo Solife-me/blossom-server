@@ -14,6 +14,7 @@ import { Hono } from "@hono/hono";
 import type { Client } from "@libsql/client";
 import type { IBlobStorage } from "../storage/interface.ts";
 import { getBlob, touchBlob } from "../db/blobs.ts";
+import { isBlobQuarantined } from "../db/moderation.ts";
 import { optionalAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
@@ -70,6 +71,12 @@ export function buildBlobsRouter(
     // Lookup metadata — DB is the index; type column tells us the on-disk extension
     const blob = await getBlob(db, hash);
     if (!blob) {
+      return errorResponse(ctx, 404, "Blob not found");
+    }
+
+    // Moderation quarantine is persistent even when background scanning is
+    // later disabled. Only an explicit admin approval makes the blob public.
+    if (await isBlobQuarantined(db, hash)) {
       return errorResponse(ctx, 404, "Blob not found");
     }
 

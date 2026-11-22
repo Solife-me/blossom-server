@@ -19,6 +19,11 @@ export const settingsDefaults = {
   },
   storage: {
     'remove-when-no-owners': false,
+    'total-limit-gb': 500,
+    'protected-per-user-mb': 100,
+    'total-per-user-mb': 500,
+    'enable-storage-plans': false,
+    'lnbits-invoice-key': '',
     rules: DEFAULT_STORAGE_RULES,
   },
   upload: {
@@ -27,6 +32,7 @@ export const settingsDefaults = {
     'max-size-mib': 2048,
     workers: 0,
     'require-pubkey-in-rule': false,
+    'blocked-pubkeys': [],
   },
   mirror: {
     enabled: true,
@@ -48,6 +54,7 @@ export const settingsDefaults = {
   landing: {
     enabled: true,
     title: 'Blossom Server',
+    'show-stats': true,
   },
   dashboard: {
     enabled: false,
@@ -56,6 +63,15 @@ export const settingsDefaults = {
   },
   report: {
     enabled: true,
+  },
+  moderation: {
+    enabled: true,
+    threshold: 0.8,
+    'scan-images': true,
+    'scan-videos': true,
+    'video-frames': 3,
+    'max-scan-mib': 512,
+    'auto-delete': false,
   },
   prune: {
     'initial-delay-seconds': 60,
@@ -77,6 +93,28 @@ export const settingsShape = z.looseObject({
       'remove-when-no-owners': z
         .boolean()
         .catch(settingsDefaults.storage['remove-when-no-owners']),
+      'total-limit-gb': z
+        .number()
+        .int()
+        .min(1)
+        .max(9_000_000)
+        .catch(settingsDefaults.storage['total-limit-gb']),
+      'protected-per-user-mb': z
+        .number()
+        .int()
+        .min(0)
+        .max(9_000_000_000)
+        .catch(settingsDefaults.storage['protected-per-user-mb']),
+      'total-per-user-mb': z
+        .number()
+        .int()
+        .min(1)
+        .max(9_000_000_000)
+        .catch(settingsDefaults.storage['total-per-user-mb']),
+      'enable-storage-plans': z
+        .boolean()
+        .catch(settingsDefaults.storage['enable-storage-plans']),
+      'lnbits-invoice-key': z.string().catch(''),
       rules: z.array(storageRuleShape).catch(settingsDefaults.storage.rules),
     })
     .catch(settingsDefaults.storage),
@@ -95,6 +133,9 @@ export const settingsShape = z.looseObject({
       'require-pubkey-in-rule': z
         .boolean()
         .catch(settingsDefaults.upload['require-pubkey-in-rule']),
+      'blocked-pubkeys': z
+        .array(z.string())
+        .catch(settingsDefaults.upload['blocked-pubkeys']),
     })
     .catch(settingsDefaults.upload),
   mirror: z
@@ -142,6 +183,7 @@ export const settingsShape = z.looseObject({
     .looseObject({
       enabled: z.boolean().catch(settingsDefaults.landing.enabled),
       title: z.string().catch(settingsDefaults.landing.title),
+      'show-stats': z.boolean().catch(settingsDefaults.landing['show-stats']),
     })
     .catch(settingsDefaults.landing),
   dashboard: z
@@ -156,6 +198,36 @@ export const settingsShape = z.looseObject({
       enabled: z.boolean().catch(settingsDefaults.report.enabled),
     })
     .catch(settingsDefaults.report),
+  moderation: z
+    .looseObject({
+      enabled: z.boolean().catch(settingsDefaults.moderation.enabled),
+      threshold: z
+        .number()
+        .min(0)
+        .max(1)
+        .catch(settingsDefaults.moderation.threshold),
+      'scan-images': z
+        .boolean()
+        .catch(settingsDefaults.moderation['scan-images']),
+      'scan-videos': z
+        .boolean()
+        .catch(settingsDefaults.moderation['scan-videos']),
+      'video-frames': z
+        .number()
+        .int()
+        .min(1)
+        .max(30)
+        .catch(settingsDefaults.moderation['video-frames']),
+      'max-scan-mib': z
+        .number()
+        .int()
+        .positive()
+        .catch(settingsDefaults.moderation['max-scan-mib']),
+      'auto-delete': z
+        .boolean()
+        .catch(settingsDefaults.moderation['auto-delete']),
+    })
+    .catch(settingsDefaults.moderation),
   prune: z
     .looseObject({
       'initial-delay-seconds': z

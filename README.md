@@ -27,6 +27,11 @@ hash. Built with [Deno 2](https://deno.com), [Hono](https://hono.dev), and [LibS
 - **Docker + Docker Compose** (recommended)
 - **or** [Deno 2.x](https://docs.deno.com/runtime/getting_started/installation/) for running from source
 
+> **Deno 2.9.8 or newer is required.** Deno validates TLS against the certificate roots and compromised-key denylist compiled into the binary, and 2.9.8 is the
+> first release that distrusts the eMudhra intermediates involved in the October 2026 CA-key compromise. An older runtime can be intercepted on outbound TLS —
+> mirror fetches, S3 storage endpoints, remote libSQL/Turso, and Nostr relays. The container images pin a patched Deno, startup refuses an older runtime, and
+> `deno task check:runtime` verifies a local install.
+
 ## Quick Start — Docker
 
 ```sh
@@ -159,11 +164,11 @@ deno task start /etc/blossom/config.yml
 
 ## StartOS Package
 
-The repository includes a native StartOS package wrapper built with `@start9labs/start-sdk` 2.0. The package uses local blob storage, exposes the landing page
+The repository includes a native StartOS package wrapper built with `@start9labs/start-sdk` 3.0.3. The package uses local blob storage, exposes the landing page
 and admin dashboard as StartOS interfaces, renders configuration through StartOS actions, and includes the complete `main` volume in backups.
 
-Building requires Node.js 22 or newer, Docker, `jq`, and Start CLI 1.1.0 or newer. The repository must be inside a StartOS packaging workspace; initialize the
-directory that contains this repository first:
+Building requires Node.js 22.23.4, 24.22.1, or 26.12.1 or newer, Docker, `jq`, and Start CLI 1.1.0 or newer. The repository must be inside a StartOS packaging
+workspace; initialize the directory that contains this repository first:
 
 ```sh
 cd ..
@@ -206,6 +211,7 @@ Compose example and NixOS module enable this safeguard automatically; direct sou
 | `upload.maxSize`             | `2147483648`     | Maximum upload size in bytes (2 GB)                                                                                    |
 | `upload.workers`             | `0`              | Upload worker threads (0 = one per CPU core)                                                                           |
 | `upload.requirePubkeyInRule` | `false`          | Reject uploads unless the uploader's pubkey appears in a storage rule                                                  |
+| `upload.blockedPubkeys`      | `[]`             | Npubs or hex pubkeys blocked from `/upload`, `/mirror`, and `/media` while reads and owner deletes remain available    |
 | `mirror.enabled`             | `true`           | Enable `PUT /mirror` (BUD-04)                                                                                          |
 | `mirror.connectTimeout`      | `30000`          | Timeout (ms) to connect to the origin; 0 = no limit                                                                    |
 | `mirror.bodyTimeout`         | `0`              | Timeout (ms) for full body transfer from origin; 0 = no limit                                                          |
@@ -216,8 +222,10 @@ Compose example and NixOS module enable this safeguard automatically; direct sou
 | `media.enabled`              | `false`          | Enable `PUT /media` (BUD-05); requires ffmpeg for video                                                                |
 | `media.requirePubkeyInRule`  | `true`           | Reject media uploads unless the uploader's pubkey appears in the matching storage rule                                 |
 | `report.enabled`             | `true`           | Enable `PUT /report` (BUD-09)                                                                                          |
+| `moderation.enabled`         | `false`          | Scan public unencrypted images/videos asynchronously and quarantine explicit content                                   |
 | `landing.enabled`            | `true`           | Enable the landing page at `/`                                                                                         |
 | `landing.title`              | `Blossom Server` | Page title shown in `<title>` and `<h1>`                                                                               |
+| `landing.showStats`          | `true`           | Show blob count, storage usage, and 24-hour upload statistics on the landing page                                      |
 | `dashboard.enabled`          | `false`          | Enable the admin dashboard at `/admin`                                                                                 |
 
 For all options with inline documentation, see [`config.example.yml`](config.example.yml).
@@ -225,6 +233,16 @@ For all options with inline documentation, see [`config.example.yml`](config.exa
 Existing configurations with a `media` section that omit `media.requirePubkeyInRule` temporarily inherit `upload.requirePubkeyInRule` and log a migration
 warning. Set the media option explicitly to avoid the compatibility fallback. New configurations default it to `true` so media processing is limited to pubkeys
 named by matching storage rules.
+
+`upload.blockedPubkeys` is a targeted denylist for authenticated uploaders. Entries may be NIP-19 npubs or 64-character hexadecimal pubkeys and are normalized
+to hex at startup. The denylist applies before upload bodies, mirror origin fetches, and media processing, but does not prevent blocked owners from reading,
+listing, or deleting blobs they already own.
+
+`moderation` runs after upload completion, so model inference never delays the upload response. Only blobs stored as `image/*` or `video/*` are eligible;
+`application/octet-stream`, non-media content, and media carrying a NIP-94 encryption marker pass through unscanned. The included local NudeNet scanner
+quarantines matches by default, which makes the blob return 404 from public GET/HEAD until an admin approves it in `/admin/moderation` or deletes it. Set
+`moderation.onFlag: delete` only when automatic permanent deletion is desired. Existing eligible blobs are queued when the server starts, and video moderation
+samples evenly spaced frames rather than downloading or scanning every frame.
 
 ### S3 Storage Backend
 
@@ -366,6 +384,16 @@ Successful upload, mirror, and media responses return a `BlobDescriptor`:
 
 All error responses use `Content-Type: text/plain`. The reason is included in both the response body and an `X-Reason` header.
 
+## Storage plans
+
+In StartOS, open **Actions → Configure Blossom Server → Storage** to set the server cap and the free protected and total allowances per user. Defaults are 500
+GB server-wide, 100 MB protected per user, and 500 MB total per user. Enable storage plans and enter a dedicated LNbits wallet’s invoice key to activate
+checkout through the local LNbits service. Open **Storage plans** in Blossom Admin to configure named tiers and USD prices, see active subscriber npubs, and
+manage complimentary grants.
+
+Enable per-account quotas, renewable protection, and a private storage inventory with optional LNbits checkout. See the
+[operator and client guide](docs/storage-plans.md).
+
 ## Admin Dashboard
 
 Enable the server-rendered admin dashboard (Hono JSX, no separate SPA) to manage blobs, users, rules, and reports:
@@ -387,6 +415,7 @@ The dashboard is available at `http://localhost:3000/admin` and is protected by 
 - **Blobs** — browse, search, and force-delete blobs
 - **Users** — list uploaders with Nostr profile metadata lookup
 - **Rules** — view active storage retention rules
+- **Moderation** — review quarantined public media, approve false positives, rescan, or delete content
 - **Reports** — review and dismiss BUD-09 blob reports
 
 ## Development

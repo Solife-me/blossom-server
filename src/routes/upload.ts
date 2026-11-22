@@ -28,7 +28,10 @@ import { Hono } from "@hono/hono";
 import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
 import { ulid } from "@std/ulid";
-import { getBlob, hasBlob, insertBlob, isOwner } from "../db/blobs.ts";
+import { getBlob } from "../db/blobs.ts";
+import { checkUploadQuota, saveBlob, serverStorageLimit } from "../quota/storage.ts";
+import { retentionMode, setRetentionHeaders } from "../quota/upload-headers.ts";
+import { maybeEnqueueModeration } from "../moderation/service.ts";
 import { requireAuth, requireXTag } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { debug } from "../middleware/debug.ts";
@@ -36,10 +39,10 @@ import { errorResponse } from "../middleware/errors.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
 import type { Config } from "../config/schema.ts";
-import { mimeToExt } from "../utils/mime.ts";
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
 import { byteCapGuard, drainBody } from "../utils/streams.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
+import { isPubkeyBlocked } from "../utils/pubkeys.ts";
 import { getFileRule } from "../prune/rules.ts";
 import { extractDimensions } from "../optimize/dimensions.ts";
 
@@ -81,6 +84,11 @@ export function buildUploadRouter(
       }
     }
 
+    const preflightPubkey = ctx.get("auth")?.pubkey;
+    if (isPubkeyBlocked(preflightPubkey, config.upload.blockedPubkeys)) {
+      return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
+    }
+
     const xSha256 = ctx.req.header("x-sha-256")?.toLowerCase() ?? null;
     if (xSha256 && !/^[0-9a-f]{64}$/.test(xSha256)) {
       return errorResponse(ctx, 400, "Invalid X-SHA-256 header format");
@@ -119,7 +127,6 @@ export function buildUploadRouter(
       );
     }
 
-    const preflightPubkey = ctx.get("auth")?.pubkey;
     const rule = getFileRule(
       { mimeType: xContentType, pubkey: preflightPubkey },
       config.storage.rules,
@@ -140,12 +147,26 @@ export function buildUploadRouter(
       );
     }
 
+    if (serverStorageLimit(config) !== undefined) {
+      const existing = xSha256 ? await getBlob(db, xSha256) : null;
+      const mode = retentionMode(auth);
+      const decision = await checkUploadQuota(
+        db,
+        config,
+        auth?.pubkey ?? "anonymous",
+        size,
+        existing,
+        mode,
+      );
+      setRetentionHeaders(ctx, config, mode, decision);
+    }
+
     if (getPool().available === 0) {
       return errorResponse(ctx, 503, "Server busy, try again later");
     }
 
     // If hash provided and blob already exists, signal upload can be skipped
-    if (xSha256 && (await hasBlob(db, xSha256))) {
+    if (xSha256 && (await getBlob(db, xSha256))) {
       return ctx.body(null, 200, { "X-Reason": "Blob already exists (dedup)" });
     }
 
@@ -173,6 +194,16 @@ export function buildUploadRouter(
         }
         throw err;
       }
+    }
+
+    const uploaderPubkey = ctx.get("auth")?.pubkey;
+    if (isPubkeyBlocked(uploaderPubkey, config.upload.blockedPubkeys)) {
+      await ctx.req.raw.body?.cancel();
+      debug(
+        debugPrefix,
+        `rejected: blocked pubkey=${uploaderPubkey?.slice(0, 8)}`,
+      );
+      return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
     }
 
     debug(
@@ -263,54 +294,78 @@ export function buildUploadRouter(
       }
     }
 
-    // Derive file extension from MIME type — used for on-disk filename and URL
-    const ext = mimeToExt(mimeType);
+    const mode = retentionMode(auth);
+    const duplicate = xSha256 ? await getBlob(db, xSha256) : null;
+    if (serverStorageLimit(config) !== undefined) {
+      try {
+        await checkUploadQuota(
+          db,
+          config,
+          auth?.pubkey ?? "anonymous",
+          contentLength,
+          duplicate,
+          mode,
+        );
+      } catch (err) {
+        await ctx.req.raw.body?.cancel().catch(() => {});
+        throw err;
+      }
+    }
 
-    if (xSha256 && (await hasBlob(db, xSha256))) {
-      const existing = await getBlob(db, xSha256);
-      if (existing) {
-        // Drain rather than cancel while the body remains within maxSize so a
-        // successful 200 response does not reset a client that is still sending.
-        // Only reached when the client skipped the BUD-06 dedup preflight.
-        const withinLimit = await drainBody(
-          ctx.req.raw.body,
-          config.upload.maxSize,
+    if (duplicate) {
+      // Drain rather than cancel while the body remains within maxSize so a
+      // successful 200 response does not reset a client that is still sending.
+      // Only reached when the client skipped the BUD-06 dedup preflight.
+      const withinLimit = await drainBody(
+        ctx.req.raw.body,
+        config.upload.maxSize,
+      );
+      if (!withinLimit) {
+        return errorResponse(
+          ctx,
+          413,
+          `File too large. Maximum allowed size is ${config.upload.maxSize} bytes`,
         );
-        if (!withinLimit) {
-          return errorResponse(
-            ctx,
-            413,
-            `File too large. Maximum allowed size is ${config.upload.maxSize} bytes`,
-          );
-        }
-        debug(
-          debugPrefix,
-          `dedup hit — returning existing blob ${xSha256.slice(0, 8)}`,
-        );
-        // Register this pubkey as an owner if they aren't already
-        if (auth && !(await isOwner(db, xSha256, auth.pubkey))) {
-          await insertBlob(db, existing, auth.pubkey);
-        }
-        const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-        const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
-        const type = existing.type ?? "application/octet-stream";
-        return ctx.json(
-          {
+      }
+      debug(
+        debugPrefix,
+        `dedup hit — returning existing blob ${duplicate.sha256.slice(0, 8)}`,
+      );
+      const saved = await saveBlob(
+        db,
+        storage,
+        config,
+        duplicate,
+        auth?.pubkey,
+        { mode },
+      );
+      const existing = saved.blob;
+      setRetentionHeaders(ctx, config, mode, saved.retention);
+      maybeEnqueueModeration(
+        db,
+        config.moderation,
+        existing,
+        auth?.pubkey ?? "anonymous",
+      );
+      const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
+      const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
+      const type = existing.type ?? "application/octet-stream";
+      return ctx.json(
+        {
+          url,
+          sha256: existing.sha256,
+          size: existing.size,
+          type,
+          uploaded: existing.uploaded,
+          nip94: nip94Tags({
             url,
             sha256: existing.sha256,
             size: existing.size,
             type,
-            uploaded: existing.uploaded,
-            nip94: nip94Tags({
-              url,
-              sha256: existing.sha256,
-              size: existing.size,
-              type,
-              tags: existing.nip94,
-            }),
-          } satisfies BlobDescriptor,
-        );
-      }
+            tags: existing.nip94,
+          }),
+        } satisfies BlobDescriptor,
+      );
     }
 
     const body = ctx.req.raw.body;
@@ -405,7 +460,9 @@ export function buildUploadRouter(
           await storage.abortWrite(session);
         } catch (cleanupErr) {
           const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
-          console.error(`${debugPrefix} failed to remove unauthorized staged upload ${session.tmpPath}: ${cleanupMsg}`);
+          console.error(
+            `${debugPrefix} failed to remove unauthorized staged upload ${session.tmpPath}: ${cleanupMsg}`,
+          );
           throw cleanupErr;
         }
         if (err instanceof HTTPException) {
@@ -419,30 +476,36 @@ export function buildUploadRouter(
     const dim = await extractDimensions(session.tmpPath, blobType);
     debug(debugPrefix, `dim=${dim ?? "none"}`);
 
-    debug(debugPrefix, `commitWrite start hash=${hash} ext=${ext}`);
-    const t0 = Date.now();
-    try {
-      await storage.commitWrite(session, hash, ext);
-      const t1 = Date.now();
-      debug(debugPrefix, `commitWrite complete elapsed=${t1 - t0}ms`);
-    } catch (err) {
+    const now = Math.floor(Date.now() / 1000);
+    const saved = await saveBlob(
+      db,
+      storage,
+      config,
+      {
+        sha256: hash,
+        size,
+        type: blobType,
+        uploaded: now,
+        nip94: optionalNip94Tags({ dim }),
+      },
+      auth?.pubkey,
+      {
+        mode,
+        commit: (ext) => storage.commitWrite(session, hash, ext),
+        discard: () => storage.abortWrite(session),
+      },
+    ).catch(async (err) => {
       await storage.abortWrite(session).catch(() => {});
       throw err;
-    }
-
-    const now = Math.floor(Date.now() / 1000);
-    const blobRecord = {
-      sha256: hash,
-      size,
-      type: blobType,
-      uploaded: now,
-      nip94: optionalNip94Tags({ dim }),
-    };
-    debug(debugPrefix, `insertBlob start hash=${hash}`);
-    const t2 = Date.now();
-    await insertBlob(db, blobRecord, auth?.pubkey ?? "anonymous");
-    const t3 = Date.now();
-    debug(debugPrefix, `insertBlob complete elapsed=${t3 - t2}ms`);
+    });
+    const blobRecord = saved.blob;
+    setRetentionHeaders(ctx, config, mode, saved.retention);
+    maybeEnqueueModeration(
+      db,
+      config.moderation,
+      blobRecord,
+      auth?.pubkey ?? "anonymous",
+    );
 
     debug(
       debugPrefix,
@@ -457,7 +520,7 @@ export function buildUploadRouter(
         sha256: hash,
         size,
         type,
-        uploaded: now,
+        uploaded: blobRecord.uploaded,
         nip94: nip94Tags({
           url,
           sha256: hash,
@@ -466,7 +529,7 @@ export function buildUploadRouter(
           tags: blobRecord.nip94,
         }),
       } satisfies BlobDescriptor,
-      201,
+      saved.existed ? 200 : 201,
     );
   });
 

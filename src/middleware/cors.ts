@@ -9,7 +9,7 @@ import { cors } from "@hono/hono/cors";
 export const corsMiddleware = cors({
   origin: "*",
   allowHeaders: ["Authorization", "Content-Type", "*"],
-  allowMethods: ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"],
-  exposeHeaders: ["X-Reason", "Content-Range"],
+  allowMethods: ["GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS"],
+  exposeHeaders: ["X-Reason", "Content-Range", "X-Blossom-Retention", "X-Blossom-Protected-Until", "X-Blossom-Storage-Error"],
   maxAge: 86400,
 });

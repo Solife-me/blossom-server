@@ -1,18 +1,18 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '6.4.1:2',
+  version: '6.5.0:5',
   releaseNotes: {
     en_US:
-      'Restores direct StartOS upgrades from Blossom Server 6.2.1:0 while retaining SDK 3.0.3 and the StartOS 0.4.0.2 minimum.',
+      'Configure multiple paid storage tiers with monthly or yearly USD prices. View active subscribers and their npubs in Blossom Admin. Adjust the protected and total storage allowances per user in StartOS Actions.',
     es_ES:
-      'Restaura las actualizaciones directas de StartOS desde Blossom Server 6.2.1:0, manteniendo SDK 3.0.3 y el requisito minimo de StartOS 0.4.0.2.',
+      'Configura varios planes de almacenamiento de pago con precios mensuales o anuales en USD. Consulta los suscriptores activos y sus npubs en Blossom Admin. Ajusta las cuotas de almacenamiento protegido y total por usuario en las acciones de StartOS.',
     de_DE:
-      'Stellt direkte StartOS-Updates von Blossom Server 6.2.1:0 wieder her und behaelt SDK 3.0.3 sowie StartOS 0.4.0.2 als Mindestversion bei.',
+      'Richte mehrere kostenpflichtige Speicherpläne mit Monats- oder Jahrespreisen in USD ein. Aktive Abonnenten und ihre npubs sind in Blossom Admin sichtbar. Passe die Limits für geschützten und gesamten Speicher pro Benutzer in den StartOS-Aktionen an.',
     pl_PL:
-      'Przywraca bezposrednie aktualizacje StartOS z Blossom Server 6.2.1:0, zachowujac SDK 3.0.3 i minimalna wersje StartOS 0.4.0.2.',
+      'Skonfiguruj kilka płatnych planów pamięci z cenami miesięcznymi lub rocznymi w USD. Zobacz aktywnych subskrybentów i ich klucze npub w Blossom Admin. Ustaw limity pamięci chronionej i całkowitej dla użytkowników w akcjach StartOS.',
     fr_FR:
-      'Retablit les mises a jour directes de StartOS depuis Blossom Server 6.2.1:0, tout en conservant le SDK 3.0.3 et StartOS 0.4.0.2 comme version minimale.',
+      'Configurez plusieurs offres de stockage payantes avec des tarifs mensuels ou annuels en USD. Consultez les abonnés actifs et leurs npubs dans Blossom Admin. Ajustez les quotas de stockage protégé et total par utilisateur dans les actions StartOS.',
   },
   migrations: {
     up: async () => {},

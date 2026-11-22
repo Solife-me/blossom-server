@@ -2,8 +2,40 @@
 
 ## Unreleased
 
+## 6.5.0:5 - 2026-11-20
+
+### Minor Changes
+
+- Add opt-in per-account storage limits, renewable blob protection, and a private Nostr-authenticated storage inventory.
+- Add USD-priced monthly and yearly Lightning offers through LNbits and complimentary storage grants for individual Nostr pubkeys.
+- Add a total blob storage cap in StartOS Actions, starting at 500 GB.
+- Set the free protected and total per-account storage allowances in StartOS Actions.
+- Configure multiple named paid storage plans and view active subscribers’ Nostr public keys in Blossom Admin.
+
+- Add opt-in background moderation for public images and videos. A bundled local NudeNet scanner flags explicit nudity after the upload has completed,
+  quarantines matches from public GET/HEAD by default, and exposes review, approval, rescan, and deletion controls at `/admin/moderation`. Encrypted blobs,
+  `application/octet-stream`, and every non-image/video MIME type pass through without scanning; video moderation samples representative frames and runs
+  inference outside the upload path.
+- Add `upload.blockedPubkeys`, accepting npubs or hex pubkeys, to reject selected authenticated accounts before upload bodies, mirror origin fetches, or media
+  processing while leaving public uploads open for everyone else.
+- Add the upstream `landing.showStats` option to hide the "Server Stats" section of the landing page.
+
 ### Patch Changes
 
+- Preserve the existing StartOS `/data/data` database/blob layout and stable `ui-multi`/`primary` interface identifiers during upgrades, preventing an empty
+  replacement store and keeping the public tunnel bridge port intact.
+- Make the admin dashboard responsive on phones with a compact top navigation, card-style data tables, stacked search and pagination controls, larger touch
+  targets, and mobile-friendly detail cards.
+- Integrate the upstream Docker Compose healthcheck fix so Debian-based images are probed with Deno instead of unavailable `wget`, including when the landing
+  page is disabled; contributed by [@nogringo](https://github.com/nogringo) in [#69](https://github.com/hzrd149/blossom-server/pull/69).
+- Integrate the upstream landing-page fix that disables window.nostr.js overflow injection and removes nested scrollbars.
+- Pin the container and StartOS images to Deno 2.9.8 and refuse to run on an older runtime. Deno validates TLS against the certificate roots and compromised-key
+  denylist compiled into the binary, and 2.9.8 is the first release that distrusts the eMudhra intermediates involved in the October 2026 CA-key compromise. An
+  older runtime could be intercepted on outbound TLS — mirror fetches, S3 storage endpoints, remote libSQL/Turso, and Nostr relays. Startup now fails by
+  default; `BLOSSOM_ALLOW_INSECURE_RUNTIME=1` is available only as an explicit recovery override.
+- Update Hono to 4.13.13, Sharp to 0.35.5, file-type to 21.3.4, and the local scan tool to 0.18.1 to clear current high and moderate dependency advisories.
+- Require a Node.js release containing the October 2026 security fixes (22.23.4, 24.22.1, or 26.12.1+) for StartOS packaging and enforce it with npm and nvm
+  version files.
 - Repackage the StartOS service with StartOS SDK 3.0.3, preserve existing StartOS settings during SDK-managed file updates, and restore direct upgrades from
   package version 6.2.1:0. The package now requires StartOS 0.4.0.2 or later.
 

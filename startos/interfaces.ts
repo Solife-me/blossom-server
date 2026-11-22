@@ -3,7 +3,9 @@ import { sdk } from './sdk'
 import { uiPort } from './utils'
 
 export const setInterfaces = sdk.setupInterfaces(async ({ effects }) => {
-  const multi = sdk.MultiHost.of(effects, 'web')
+  // Keep these IDs stable so StartOS preserves the existing external bridge
+  // port used by the operator's Cloudflare tunnel across upgrades.
+  const multi = sdk.MultiHost.of(effects, 'ui-multi')
   const origin = await multi.bindPort(uiPort, {
     protocol: 'http',
     preferredExternalPort: 80,
@@ -11,7 +13,7 @@ export const setInterfaces = sdk.setupInterfaces(async ({ effects }) => {
 
   const landing = sdk.createInterface(effects, {
     name: i18n('Landing Page'),
-    id: 'ui',
+    id: 'primary',
     description: i18n('The Blossom landing page and HTTP API.'),
     type: 'ui',
     masked: false,

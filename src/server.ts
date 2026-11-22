@@ -17,6 +17,7 @@ import { onError } from "./middleware/errors.ts";
 import { requestLogger } from "./middleware/logger.ts";
 import { envelopeAdmissionMiddleware } from "./middleware/envelope.ts";
 
+import { buildStoragePlansRouter } from "./routes/storage-plans.ts";
 import { buildBlossomRouter } from "./routes/blossom-router.ts";
 import { buildLandingRouter, PUBLIC_DIR, warnIfStylesheetMissing } from "./routes/landing.tsx";
 import { isStaticCandidate } from "./utils/url.ts";
@@ -48,7 +49,12 @@ export async function buildApp(
   app.use("*", envelopeAdmissionMiddleware());
 
   // BUD-11: parse auth header — populate ctx.var.auth (never blocks)
-  app.use("*", authMiddleware(config.publicDomain));
+  const blossomAuth = authMiddleware(config.publicDomain);
+  app.use("*", (ctx, next) => {
+    const path = ctx.req.path;
+    if (config.storagePlans.enabled && (path === "/api/storage/v1" || path.startsWith("/api/storage/v1/"))) return next();
+    return blossomAuth(ctx, next);
+  });
 
   // Serve any file from the public directory at its root-relative URL.
   // Requests that do not map to a file fall through to the app routes below.
@@ -76,6 +82,8 @@ export async function buildApp(
     const { buildAdminRouter } = await import("./routes/admin-router.tsx");
     app.route("/admin", buildAdminRouter(db, storage, config));
   }
+
+  if (config.storagePlans.enabled) app.route("/api/storage/v1", buildStoragePlansRouter(db, config));
 
   // Blossom protocol routes (BUDs 01/02/04/05/06/09) — collected in a single
   // sub-app with its own BUD-01-compliant onError (text/plain + X-Reason).

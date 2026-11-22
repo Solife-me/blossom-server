@@ -29,13 +29,13 @@ export const UsersPage: FC<UsersPageProps> = async ({ db, page, q }) => {
       />
 
       {/* Search form */}
-      <form method="get" action="/admin/users" class="mb-4 flex gap-2">
+      <form method="get" action="/admin/users" class="mb-4 flex flex-col gap-2 sm:flex-row">
         <input
           type="text"
           name="q"
           value={q}
           placeholder="Search by pubkey…"
-          class="flex-1 max-w-md bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-gray-200 placeholder-gray-600 focus:outline-none focus:border-purple-500"
+          class="w-full flex-1 bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-gray-200 placeholder-gray-600 focus:outline-none focus:border-purple-500 sm:max-w-md"
         />
         <button
           type="submit"
@@ -78,7 +78,7 @@ export const UsersPage: FC<UsersPageProps> = async ({ db, page, q }) => {
                       key={user.pubkey}
                       class="hover:bg-gray-900 transition-colors"
                     >
-                      <Td mono>
+                      <Td label="Pubkey" mono>
                         <a
                           href={`/admin/users/${user.pubkey}`}
                           title={user.pubkey}
@@ -87,11 +87,11 @@ export const UsersPage: FC<UsersPageProps> = async ({ db, page, q }) => {
                           {truncateHash(user.pubkey)}
                         </a>
                       </Td>
-                      <Td>
+                      <Td label="Blobs">
                         <Badge>{blobCount}</Badge>
                       </Td>
-                      <Td>—</Td>
-                      <Td>
+                      <Td label="Total Size">—</Td>
+                      <Td label="Actions">
                         <a
                           href={`/admin/users/${user.pubkey}`}
                           class="text-xs text-purple-400 hover:text-purple-300 hover:underline"

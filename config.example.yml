@@ -112,6 +112,18 @@ storage:
   #   - type: "*"
   #     expiration: 1 week
 
+# Per-account storage plans and optional Lightning checkout
+storagePlans:
+  enabled: false
+  # Defaults to 500 GB when plans are enabled. Set explicitly to enforce the
+  # stored blob cap independently of plans.
+  # serverLimitBytes: 500000000000
+  freeProtectedBytes: 100000000
+  freeTotalBytes: 500000000
+  # lnbits:
+  #   url: "http://lnbits.internal:5000"
+  #   invoiceKey: "${LNBITS_INVOICE_KEY}"
+
 # ---------------------------------------------------------------------------
 # Upload  (BUD-02 / BUD-06)
 # ---------------------------------------------------------------------------
@@ -147,6 +159,13 @@ upload:
   # in at least one storage rule's "pubkeys" list.
   # Enables closed/invite-only servers. Only meaningful with pubkey-scoped rules.
   requirePubkeyInRule: false
+
+  # Nostr accounts prohibited from uploading through /upload, /mirror, and
+  # /media. Accepts npubs or 64-character hex pubkeys. Blocked owners can still
+  # read, list, and delete blobs they already own.
+  blockedPubkeys: []
+  # blockedPubkeys:
+  #   - npub1...
 
 # ---------------------------------------------------------------------------
 # Mirror  (BUD-04)
@@ -335,6 +354,9 @@ landing:
   # Page title shown in <title> and <h1>.
   title: "Blossom Server"
 
+  # Show the "Server Stats" section (blob count, storage used, uploads in the last 24h).
+  showStats: true
+
 # ---------------------------------------------------------------------------
 # Blob reports (BUD-09)
 # ---------------------------------------------------------------------------
@@ -344,6 +366,52 @@ report:
   # Clients submit NIP-56 kind:1984 report events to flag blobs for review.
   # Reported blobs are stored in the database for operator review via the admin dashboard.
   enabled: true
+
+# ---------------------------------------------------------------------------
+# Background public-media moderation
+# ---------------------------------------------------------------------------
+
+moderation:
+  # Scan public images and videos after upload. The request path only inserts a
+  # queue row, so enabling this does not wait for model inference.
+  #
+  # Only blobs whose stored MIME type is image/* or video/* are eligible.
+  # application/octet-stream, encrypted blobs carrying a NIP-94 encryption marker,
+  # and all non-media content pass through without scanning.
+  enabled: false
+
+  # External local scanner. The included NudeNet script prints one JSON object
+  # to stdout. It does not send media to a remote API.
+  scanner:
+    command: python3
+    args:
+      - scripts/nsfw_scan.py
+
+  # Scores at or above this value are quarantined or deleted. NudeNet label
+  # scores range from 0 to 1; raise the threshold if legitimate nudity is being
+  # caught, lower it for stricter enforcement.
+  threshold: 0.8
+
+  scanImages: true
+  scanVideos: true
+
+  # Number of evenly spaced representative frames scanned per video.
+  videoFrames: 3
+
+  # Skip larger public media so moderation has a bounded CPU/disk cost. 0 = no
+  # size limit. Skipped files are marked approved with an explanatory detail.
+  maxScanBytes: 536870912 # 512 MiB
+
+  # Inference is CPU-intensive. One concurrent scan is a safe default.
+  concurrency: 1
+
+  # How long to wait for new work and for one scanner invocation.
+  pollIntervalMs: 5000
+  timeoutMs: 120000
+
+  # "quarantine" hides matching blobs from public GET/HEAD and surfaces them in
+  # /admin/moderation for approval or deletion. "delete" removes them permanently.
+  onFlag: quarantine
 
 # ---------------------------------------------------------------------------
 # Admin dashboard  (disabled by default)

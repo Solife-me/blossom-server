@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/denoland/deno/refs/heads/main/cli/schemas/config-file.v1.json",
   "name": "@hzrd149/blossom-server",
-  "version": "6.4.1",
+  "version": "6.5.0",
   "exports": "./main.ts",
   "license": "MIT",
   "nodeModulesDir": "auto",
@@ -20,11 +20,12 @@
     },
     "build:client": "deno bundle --frozen --lock=src/landing/client/deno.lock --config src/landing/client/deno.json --minify --platform browser -o public/client.js src/landing/client/index.tsx",
     "build:styles": "deno run --frozen --lock=src/landing/styles/deno.lock --config=src/landing/styles/deno.json -A npm:tailwindcss@3.4.17 -c tailwind.config.js -i src/landing/styles/input.css -o public/styles.css --minify",
+    "check:runtime": "deno run scripts/check-runtime.ts",
     "check:nix": "deno task nix:check",
     "update:nix-hashes": "deno task nix:update",
     "nix:check": "bash scripts/nix-check.sh",
     "nix:update": "bash scripts/nix-update-hashes.sh",
-    "scan": "deno run --allow-env --allow-sys --allow-write --allow-read --allow-run --deny-net npm:aislop scan"
+    "scan": "deno run --allow-env --allow-sys --allow-write --allow-read --allow-run --deny-net npm:aislop@0.18.1 scan"
   },
   "permissions": {
     "default": {
@@ -43,7 +44,7 @@
   },
   "imports": {
     "@bradenmacdonald/s3-lite-client": "jsr:@bradenmacdonald/s3-lite-client@^0.9.5",
-    "@hono/hono": "jsr:@hono/hono@^4.12.7",
+    "@hono/hono": "jsr:@hono/hono@^4.13.11",
     "@libsql/client": "npm:@libsql/client@^0.17.0",
     "@std/assert": "jsr:@std/assert@1",
     "@std/media-types": "jsr:@std/media-types@^1.1.0",
@@ -58,8 +59,8 @@
     "applesauce-relay": "npm:applesauce-relay@^6.2.0",
     "rxjs": "npm:rxjs@^7.8.0",
     "nostr-tools": "npm:nostr-tools@^2.23.3",
-    "sharp": "npm:sharp@^0.35.3",
-    "file-type": "npm:file-type@^19.6.0",
+    "sharp": "npm:sharp@^0.35.5",
+    "file-type": "npm:file-type@^21.3.1",
     "zod": "npm:zod@^4.3.6"
   },
   "exclude": ["src/landing/client"]

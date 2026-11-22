@@ -24,6 +24,9 @@ export interface WriteSession {
 }
 
 export interface IBlobStorage {
+  /** Local filesystem path for a blob when the backend stores directly on disk. */
+  localPath?(hash: string, ext: string): string;
+
   /** Returns true if a blob with this hash exists in storage. */
   has(hash: string, ext: string): Promise<boolean>;
 

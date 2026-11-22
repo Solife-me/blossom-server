@@ -77,13 +77,13 @@ export const BlobsPage: FC<BlobsPageProps> = async (
       />
 
       {/* Search form */}
-      <form method="get" action="/admin/blobs" class="mb-4 flex gap-2">
+      <form method="get" action="/admin/blobs" class="mb-4 flex flex-col gap-2 sm:flex-row">
         <input
           type="text"
           name="q"
           value={q}
           placeholder="Search by hash or MIME type…"
-          class="flex-1 max-w-md bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-gray-200 placeholder-gray-600 focus:outline-none focus:border-purple-500"
+          class="w-full flex-1 bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-gray-200 placeholder-gray-600 focus:outline-none focus:border-purple-500 sm:max-w-md"
         />
         <button
           type="submit"
@@ -134,7 +134,7 @@ export const BlobsPage: FC<BlobsPageProps> = async (
                       key={blob.sha256}
                       class="hover:bg-gray-900 transition-colors"
                     >
-                      <Td mono>
+                      <Td label="Hash" mono>
                         <a
                           href={`/admin/blobs/${blob.sha256}`}
                           class="text-purple-400 hover:text-purple-300 hover:underline"
@@ -143,7 +143,7 @@ export const BlobsPage: FC<BlobsPageProps> = async (
                           {truncateHash(blob.sha256)}
                         </a>
                       </Td>
-                      <Td>
+                      <Td label="Type">
                         {blob.type
                           ? (
                             <Badge color={mimeColor(blob.type)}>
@@ -152,13 +152,13 @@ export const BlobsPage: FC<BlobsPageProps> = async (
                           )
                           : <span class="text-gray-600">—</span>}
                       </Td>
-                      <Td>{formatBytes(blob.size)}</Td>
-                      <Td>
+                      <Td label="Size">{formatBytes(blob.size)}</Td>
+                      <Td label="Owners">
                         <Badge>{blob.owners.length}</Badge>
                       </Td>
-                      <Td>{formatDate(blob.uploaded)}</Td>
-                      <Td>
-                        <div class="flex gap-2 items-center">
+                      <Td label="Uploaded">{formatDate(blob.uploaded)}</Td>
+                      <Td label="Actions">
+                        <div class="flex flex-wrap justify-end gap-2 items-center">
                           <a
                             href={blobUrl}
                             target="_blank"

@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { loadConfig, loadConfigStrict, MissingConfigError } from "../../src/config/loader.ts";
 import { ConfigSchema } from "../../src/config/schema.ts";
@@ -22,6 +22,25 @@ Deno.test("ConfigSchema: media pubkey rule requirement can be disabled", () => {
   });
 
   assertEquals(config.media.requirePubkeyInRule, false);
+});
+
+Deno.test("ConfigSchema: blocked npubs normalize to unique hex pubkeys", () => {
+  const hex = "ff1a68c42082105d852c425bcb783c99e3c8fccafa6a93a22f3829e0ec9831cf";
+  const npub = "npub1ludx33pqsgg9mpfvgfduk7pun83u3lx2lf4f8g308q57pmycx88sg43fs9";
+  const config = ConfigSchema.parse({
+    upload: { blockedPubkeys: [npub, hex.toUpperCase()] },
+  });
+
+  assertEquals(config.upload.blockedPubkeys, [hex]);
+  assertThrows(() => ConfigSchema.parse({ upload: { blockedPubkeys: ["not-a-pubkey"] } }));
+});
+
+Deno.test("ConfigSchema: landing stats are shown by default and can be hidden", () => {
+  assertEquals(ConfigSchema.parse({}).landing.showStats, true);
+  assertEquals(
+    ConfigSchema.parse({ landing: { showStats: false } }).landing.showStats,
+    false,
+  );
 });
 
 Deno.test("loadConfig: legacy media config inherits upload pubkey setting", async () => {

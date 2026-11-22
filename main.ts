@@ -20,7 +20,34 @@ import { LocalStorage } from "./src/storage/local.ts";
 import { S3Storage } from "./src/storage/s3.ts";
 import { initPool } from "./src/workers/pool.ts";
 import { buildApp } from "./src/server.ts";
+import { reconcileOrders } from "./src/quota/billing.ts";
 import { createPruneState, pruneStorage } from "./src/prune/prune.ts";
+import { startModeration } from "./src/moderation/service.ts";
+import { checkRuntimeSecurity, describeRuntimeSecurity } from "./src/utils/runtime.ts";
+
+// Runtime trust-store guard.
+//
+// Deno validates outbound TLS against the certificate roots compiled into the
+// binary, not the operating system CA bundle. Deno 2.9.8 is the first release
+// that drops the roots whose intermediate CA private keys were compromised in
+// October 2026, so an older runtime can be intercepted on every outbound TLS
+// connection this server makes (mirror fetch, S3, remote libSQL, Nostr relays).
+const runtime = checkRuntimeSecurity();
+if (!runtime.ok) {
+  const message = describeRuntimeSecurity(runtime);
+  if (Deno.env.get("BLOSSOM_ALLOW_INSECURE_RUNTIME") === "1") {
+    console.warn(`\n[security] ${message}\n`);
+    console.warn(
+      "[security] Continuing only because BLOSSOM_ALLOW_INSECURE_RUNTIME=1",
+    );
+  } else {
+    console.error(`\n[security] ${message}\n`);
+    console.error(
+      "[security] Refusing to start. Upgrade Deno or explicitly set BLOSSOM_ALLOW_INSECURE_RUNTIME=1.",
+    );
+    Deno.exit(1);
+  }
+}
 
 const configPath = Deno.args[0] ?? "config.yml";
 const config = await loadConfig(configPath);
@@ -111,6 +138,10 @@ if (config.dashboard.enabled) {
 // Build Hono app (async — landing router loads the prebuilt client JS at startup).
 const app = await buildApp(db, storage, config);
 
+// Background media moderation. Upload completion only inserts a queue row;
+// inference runs outside the request path so public upload latency is unchanged.
+const moderation = startModeration(db, storage, config);
+
 // Start prune loop — runs if any storage rules are configured or removeWhenNoOwners is set.
 // Uses recursive setTimeout (not setInterval) so the next run starts only after the
 // current one fully completes, preventing overlapping runs under slow I/O.
@@ -140,6 +171,21 @@ if (pruneEnabled) {
     pruneTimeout = setTimeout(runPrune, config.prune.intervalMs);
   };
   pruneTimeout = setTimeout(runPrune, config.prune.initialDelayMs);
+}
+
+let reconciliationTimeout: ReturnType<typeof setTimeout> | undefined;
+const lnbits = config.storagePlans.enabled ? config.storagePlans.lnbits : undefined;
+if (lnbits) {
+  let cursor: Awaited<ReturnType<typeof reconcileOrders>>;
+  const runReconciliation = async () => {
+    try {
+      cursor = await reconcileOrders(db, lnbits, cursor);
+    } catch (err) {
+      console.warn("[storage] Payment reconciliation failed:", err);
+    }
+    reconciliationTimeout = setTimeout(runReconciliation, 60_000);
+  };
+  reconciliationTimeout = setTimeout(runReconciliation, 1_000);
 }
 
 const server = Deno.serve(
@@ -184,6 +230,10 @@ const server = Deno.serve(
         "  Admin:   dashboard              " +
           (config.dashboard.enabled ? `ready (user=${config.dashboard.username}) — http://${hostname}:${port}/admin` : "disabled"),
       );
+      console.log(
+        "  Moderation: public media        " +
+          (config.moderation.enabled ? `active (${config.moderation.onFlag}, threshold ${config.moderation.threshold})` : "disabled"),
+      );
     },
   },
   app.fetch,
@@ -193,6 +243,8 @@ const server = Deno.serve(
 const shutdown = () => {
   console.log("\nShutting down...");
   if (pruneTimeout !== undefined) clearTimeout(pruneTimeout);
+  moderation.stop();
+  if (reconciliationTimeout !== undefined) clearTimeout(reconciliationTimeout);
   pool.shutdown();
   server.shutdown();
   db.close();

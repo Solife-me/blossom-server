@@ -16,6 +16,12 @@ const pubkeyPattern = {
   description: i18n('64-character hex pubkey'),
 }
 
+const npubOrHexPattern = {
+  regex:
+    '^(?:[0-9A-Fa-f]{64}|[nN][pP][uU][bB]1[023456789ACDEFGHJKLMNPQRSTUVWXYZacdefghjklmnpqrstuvwxyz]{58})$',
+  description: i18n('Npub or 64-character hex pubkey'),
+}
+
 const storageRuleSpec = InputSpec.of({
   type: Value.text({
     name: i18n('MIME Pattern'),
@@ -83,6 +89,66 @@ export const settingsInputSpec = InputSpec.of({
         description: i18n('Delete blobs with no owners during prune cycles.'),
         default: settingsDefaults.storage['remove-when-no-owners'],
       }),
+      'total-limit-gb': Value.number({
+        name: i18n('Total Storage Cap'),
+        description: i18n(
+          'Maximum stored blob data across all accounts. One GB is one billion bytes.',
+        ),
+        required: true,
+        default: settingsDefaults.storage['total-limit-gb'],
+        min: 1,
+        max: 9_000_000,
+        integer: true,
+        units: 'GB',
+      }),
+      'enable-storage-plans': Value.toggle({
+        name: i18n('Enable Storage Plans'),
+        description: i18n(
+          'Enable per-account limits, protected storage, and the private storage inventory. Requires authenticated uploads.',
+        ),
+        default: settingsDefaults.storage['enable-storage-plans'],
+      }),
+      'protected-per-user-mb': Value.number({
+        name: i18n('Protected Storage per User'),
+        description: i18n(
+          'Free allowance for uploads with renewable protection. It counts toward the total per-user allowance.',
+        ),
+        required: true,
+        default: settingsDefaults.storage['protected-per-user-mb'],
+        min: 0,
+        max: 9_000_000_000,
+        integer: true,
+        units: 'MB',
+      }),
+      'total-per-user-mb': Value.number({
+        name: i18n('Total Storage per User'),
+        description: i18n(
+          'Free allowance for all uploads per Nostr account, including protected uploads. Paid plans and grants add to both allowances.',
+        ),
+        required: true,
+        default: settingsDefaults.storage['total-per-user-mb'],
+        min: 1,
+        max: 9_000_000_000,
+        integer: true,
+        units: 'MB',
+      }),
+      'lnbits-invoice-key': Value.text({
+        name: i18n('LNbits Invoice Key'),
+        description: i18n(
+          'Invoice key from a dedicated wallet in the local LNbits service. Leave blank to disable checkout.',
+        ),
+        required: true,
+        default: '',
+        masked: true,
+        patterns: [
+          {
+            regex: '^$|^[0-9a-fA-F]{32}$',
+            description: i18n(
+              'Enter a 32-character invoice key or leave blank.',
+            ),
+          },
+        ],
+      }),
       rules: Value.list(
         List.obj(
           {
@@ -143,6 +209,21 @@ export const settingsInputSpec = InputSpec.of({
         ),
         default: settingsDefaults.upload['require-pubkey-in-rule'],
       }),
+      'blocked-pubkeys': Value.list(
+        List.text(
+          {
+            name: i18n('Blocked Pubkeys'),
+            description: i18n(
+              'Reject these accounts before upload, mirror fetch, or media processing. Reads and owner deletes remain available.',
+            ),
+            default: settingsDefaults.upload['blocked-pubkeys'],
+          },
+          {
+            placeholder: i18n('Npub or 64-character hex pubkey'),
+            patterns: [npubOrHexPattern],
+          },
+        ),
+      ),
     }),
   ),
   mirror: Value.object(
@@ -261,6 +342,13 @@ export const settingsInputSpec = InputSpec.of({
         default: settingsDefaults.landing.title,
         placeholder: 'Blossom Server',
       }),
+      'show-stats': Value.toggle({
+        name: i18n('Show Server Stats'),
+        description: i18n(
+          'Show blob count, storage usage, and 24-hour uploads.',
+        ),
+        default: settingsDefaults.landing['show-stats'],
+      }),
     }),
   ),
   dashboard: Value.object(
@@ -303,6 +391,73 @@ export const settingsInputSpec = InputSpec.of({
         name: i18n('Enable Reports'),
         description: i18n('Enable the BUD-09 report endpoint.'),
         default: settingsDefaults.report.enabled,
+      }),
+    }),
+  ),
+  moderation: Value.object(
+    {
+      name: i18n('Moderation'),
+    },
+    InputSpec.of({
+      enabled: Value.toggle({
+        name: i18n('Enable Moderation'),
+        description: i18n(
+          'Scan public, unencrypted images and videos in the background after upload. Encrypted and non-media blobs pass through without scanning.',
+        ),
+        default: settingsDefaults.moderation.enabled,
+      }),
+      threshold: Value.number({
+        name: i18n('Explicit Content Threshold'),
+        description: i18n(
+          'Quarantine or delete public media when the local scanner score reaches this value from 0 to 1. Higher values reduce false positives.',
+        ),
+        required: true,
+        default: settingsDefaults.moderation.threshold,
+        min: 0,
+        max: 1,
+        integer: false,
+      }),
+      'scan-images': Value.toggle({
+        name: i18n('Scan Images'),
+        description: i18n('Scan blobs stored with an image content type.'),
+        default: settingsDefaults.moderation['scan-images'],
+      }),
+      'scan-videos': Value.toggle({
+        name: i18n('Scan Videos'),
+        description: i18n(
+          'Extract representative frames from videos stored with a video content type and scan each frame locally.',
+        ),
+        default: settingsDefaults.moderation['scan-videos'],
+      }),
+      'video-frames': Value.number({
+        name: i18n('Video Frames'),
+        description: i18n(
+          'Number of evenly spaced representative frames to scan from each video.',
+        ),
+        required: true,
+        default: settingsDefaults.moderation['video-frames'],
+        min: 1,
+        max: 30,
+        integer: true,
+      }),
+      'max-scan-mib': Value.number({
+        name: i18n('Maximum Scan Size'),
+        description: i18n(
+          'Public media larger than this is skipped by background moderation to bound CPU and temporary storage use.',
+        ),
+        required: true,
+        default: settingsDefaults.moderation['max-scan-mib'],
+        min: 1,
+        max: 65536,
+        integer: true,
+        units: 'MiB',
+      }),
+      'auto-delete': Value.toggle({
+        name: i18n('Auto-delete Flagged Media'),
+        description: i18n(
+          'Delete matching media automatically. Leave disabled to quarantine it for admin review, which hides public access without permanently deleting the file.',
+        ),
+        default: settingsDefaults.moderation['auto-delete'],
       }),
     }),
   ),
@@ -353,7 +508,7 @@ export const configure = sdk.Action.withInput(
   {
     name: i18n('Configure Blossom Server'),
     description: i18n(
-      'Update upload, retention, endpoint, landing page, and dashboard settings.',
+      'Update upload, retention, moderation, endpoint, landing page, and dashboard settings.',
     ),
     warning: null,
     allowedStatuses: 'any',
@@ -364,6 +519,29 @@ export const configure = sdk.Action.withInput(
   async () => (await settingsYaml.read().once()) ?? settingsDefaults,
   async ({ effects, input }) => {
     const settings = settingsShape.parse(input)
+    if (
+      settings.storage['protected-per-user-mb'] >
+      settings.storage['total-per-user-mb']
+    ) {
+      throw new Error(
+        i18n(
+          'Protected storage per user must fit within the total per-user storage limit.',
+        ),
+      )
+    }
+    if (
+      settings.storage['enable-storage-plans'] &&
+      [settings.upload, settings.mirror, settings.media].some(
+        (route) => route.enabled && !route['require-auth'],
+      )
+    ) {
+      throw new Error(
+        i18n(
+          'Turn on authentication for each enabled upload, mirror, and media endpoint before enabling storage plans.',
+        ),
+      )
+    }
+
     const currentGenerated =
       (await credentialsJson
         .read((value) => value.dashboardGeneratedPassword)

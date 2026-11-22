@@ -38,7 +38,9 @@ import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
 import { lookup } from "node:dns/promises";
 import { ulid } from "@std/ulid";
-import { getBlob, insertBlob, isOwner } from "../db/blobs.ts";
+import { getBlob } from "../db/blobs.ts";
+import { saveBlob } from "../quota/storage.ts";
+import { maybeEnqueueModeration } from "../moderation/service.ts";
 import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { debug } from "../middleware/debug.ts";
@@ -47,9 +49,9 @@ import type { IBlobStorage, WriteSession } from "../storage/interface.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
 import { byteCapGuard } from "../utils/streams.ts";
 import type { Config } from "../config/schema.ts";
-import { mimeToExt } from "../utils/mime.ts";
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
+import { isPubkeyBlocked } from "../utils/pubkeys.ts";
 import { getFileRule, pubkeyAllowedByRules } from "../prune/rules.ts";
 import { extractDimensions } from "../optimize/dimensions.ts";
 import { checkLiteralHost, parseIPv4, parseIPv6, validateResolvedRecords } from "../utils/ip-guard.ts";
@@ -239,6 +241,15 @@ export function buildMirrorRouter(
     } else {
       // Auth is optional — capture it if present for owner registration
       auth = ctx.get("auth");
+    }
+
+    if (isPubkeyBlocked(auth?.pubkey, config.upload.blockedPubkeys)) {
+      await ctx.req.raw.body?.cancel();
+      debug(
+        debugPrefix,
+        `rejected: blocked pubkey=${auth?.pubkey.slice(0, 8)}`,
+      );
+      return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
     }
 
     let mirrorUrl: URL;
@@ -538,21 +549,29 @@ export function buildMirrorRouter(
       }
     }
 
-    const ext = mimeToExt(mimeType);
-
     // Use one lookup for both existence and descriptor data. A separate
     // hasBlob() check creates a race where the row can disappear after the temp
     // file is discarded but before getBlob() returns.
-    const existing = await getBlob(db, hash);
-    if (existing) {
+    const duplicate = await getBlob(db, hash);
+    if (duplicate) {
       await storage.abortWrite(session).catch(() => {});
       debug(
         debugPrefix,
         `dedup hit — returning existing blob ${hash.slice(0, 8)}`,
       );
-      if (auth && !(await isOwner(db, hash, auth.pubkey))) {
-        await insertBlob(db, existing, auth.pubkey);
-      }
+      const { blob: existing } = await saveBlob(
+        db,
+        storage,
+        config,
+        duplicate,
+        auth?.pubkey,
+      );
+      maybeEnqueueModeration(
+        db,
+        config.moderation,
+        existing,
+        auth?.pubkey ?? "anonymous",
+      );
       const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
       const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
       const type = existing.type ?? "application/octet-stream";
@@ -578,30 +597,34 @@ export function buildMirrorRouter(
     const dim = await extractDimensions(session.tmpPath, blobType);
     debug(debugPrefix, `dim=${dim ?? "none"}`);
 
-    debug(debugPrefix, `commitWrite start hash=${hash} ext=${ext}`);
-    const t2 = Date.now();
-    try {
-      await storage.commitWrite(session, hash, ext);
-      const t3 = Date.now();
-      debug(debugPrefix, `commitWrite complete elapsed=${t3 - t2}ms`);
-    } catch (err) {
+    const now = Math.floor(Date.now() / 1000);
+    const saved = await saveBlob(
+      db,
+      storage,
+      config,
+      {
+        sha256: hash,
+        size,
+        type: blobType,
+        uploaded: now,
+        nip94: optionalNip94Tags({ dim }),
+      },
+      auth?.pubkey,
+      {
+        commit: (ext) => storage.commitWrite(session, hash, ext),
+        discard: () => storage.abortWrite(session),
+      },
+    ).catch(async (err) => {
       await storage.abortWrite(session).catch(() => {});
       throw err;
-    }
-
-    const now = Math.floor(Date.now() / 1000);
-    const blobRecord = {
-      sha256: hash,
-      size,
-      type: blobType,
-      uploaded: now,
-      nip94: optionalNip94Tags({ dim }),
-    };
-    debug(debugPrefix, `insertBlob start hash=${hash}`);
-    const t4 = Date.now();
-    await insertBlob(db, blobRecord, auth?.pubkey ?? "anonymous");
-    const t5 = Date.now();
-    debug(debugPrefix, `insertBlob complete elapsed=${t5 - t4}ms`);
+    });
+    const blobRecord = saved.blob;
+    maybeEnqueueModeration(
+      db,
+      config.moderation,
+      blobRecord,
+      auth?.pubkey ?? "anonymous",
+    );
 
     debug(
       debugPrefix,
@@ -616,7 +639,7 @@ export function buildMirrorRouter(
         sha256: hash,
         size,
         type,
-        uploaded: now,
+        uploaded: blobRecord.uploaded,
         nip94: nip94Tags({
           url,
           sha256: hash,

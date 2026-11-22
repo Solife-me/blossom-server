@@ -47,6 +47,9 @@ deno fmt
 # produce startup warnings, while blob API routes remain available.
 deno task build
 
+# Verify the Deno runtime is new enough to distrust the compromised certificate roots
+deno task check:runtime
+
 # Rebuild all Nix artifacts in sandboxes, bypass cached outputs, and check the flake.
 deno task check:nix
 
@@ -338,6 +341,10 @@ const List = () => (
 5. **Config uses YAML + Zod**, not `.env`. Env vars inject via `${VAR_NAME}` syntax in `config.yml`.
 6. **S3 storage** buffers to a local `tmpDir` before committing — the S3 bucket only ever receives hash-verified blobs.
 7. **`fluent-ffmpeg` requires a host `ffmpeg` binary** — not bundled. Video optimization silently fails without it.
+8. **Deno >= 2.9.8 is required.** Deno validates TLS against the certificate roots and compromised-key denylist compiled into the binary, not the operating
+   system CA bundle. 2.9.8 is the first release that distrusts the eMudhra intermediates involved in the October 2026 CA-key compromise, so an older runtime
+   leaves outbound TLS open to interception. The container images pin a patched Deno, CI runs `deno task check:runtime`, and startup fails by default. The Nix
+   package also fails closed via `nix/deno.nix` until nixpkgs ships a fixed Deno. Never lower `MINIMUM_DENO_VERSION` in `src/utils/runtime.ts`.
 
 ---
 

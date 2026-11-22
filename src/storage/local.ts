@@ -33,6 +33,10 @@ export class LocalStorage implements IBlobStorage {
     return ext ? join(this.dir, `${hash}.${ext}`) : join(this.dir, hash);
   }
 
+  localPath(hash: string, ext: string): string {
+    return this.blobPath(hash, ext);
+  }
+
   private tmpPath(id: string): string {
     return join(this.tmpDir, id);
   }

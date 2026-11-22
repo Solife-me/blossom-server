@@ -109,7 +109,7 @@ export const UserDetailPage: FC<UserDetailPageProps> = async (
       />
 
       {/* Identity card */}
-      <div class="bg-gray-900 border border-gray-800 rounded-lg p-5 mb-6 space-y-4">
+      <div class="bg-gray-900 border border-gray-800 rounded-lg p-4 mb-6 space-y-4 sm:p-5">
         <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">
           Identity
         </h2>
@@ -217,7 +217,7 @@ export const UserDetailPage: FC<UserDetailPageProps> = async (
                   key={blob.sha256}
                   class="hover:bg-gray-900 transition-colors"
                 >
-                  <Td mono>
+                  <Td label="Hash" mono>
                     <a
                       href={`/admin/blobs/${blob.sha256}`}
                       class="text-purple-400 hover:text-purple-300 hover:underline"
@@ -225,12 +225,12 @@ export const UserDetailPage: FC<UserDetailPageProps> = async (
                       {truncateHash(blob.sha256)}
                     </a>
                   </Td>
-                  <Td>
+                  <Td label="Type">
                     {blob.type ? <Badge color="blue">{blob.type}</Badge> : <span class="text-gray-600 text-xs">—</span>}
                   </Td>
-                  <Td>{formatBytes(blob.size)}</Td>
-                  <Td>{formatDate(blob.uploaded)}</Td>
-                  <Td>
+                  <Td label="Size">{formatBytes(blob.size)}</Td>
+                  <Td label="Uploaded">{formatDate(blob.uploaded)}</Td>
+                  <Td label="Actions">
                     <DangerButton
                       onclick={`adminAction('/admin/api/blobs/${blob.sha256}','DELETE','Delete this blob permanently? This cannot be undone.')`}
                     >

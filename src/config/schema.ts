@@ -1,4 +1,17 @@
 import { z } from "zod";
+import { normalizeNostrPubkey } from "../utils/pubkeys.ts";
+
+const NostrPubkeySchema = z.string().transform((value, ctx) => {
+  const normalized = normalizeNostrPubkey(value);
+  if (normalized === null) {
+    ctx.addIssue({
+      code: "custom",
+      message: "Expected an npub or 64-character hexadecimal Nostr pubkey",
+    });
+    return z.NEVER;
+  }
+  return normalized;
+});
 
 export const StorageRuleSchema = z.object({
   type: z
@@ -12,7 +25,7 @@ export const StorageRuleSchema = z.object({
       'How long a blob may go unaccessed before being pruned. Human-readable duration: "7 days", "1 month", "24 hours".',
     ),
   pubkeys: z
-    .array(z.string())
+    .array(NostrPubkeySchema)
     .optional()
     .describe(
       "Optional list of Nostr pubkeys (hex) this rule applies to. When set, only blobs uploaded by one of these pubkeys are matched.",
@@ -140,6 +153,13 @@ const UploadSchema = z.object({
     .default(false)
     .describe(
       "When true, uploads are rejected unless the uploader's pubkey appears in at least one storage rule's pubkeys list. Enables closed/invite-only servers.",
+    ),
+  blockedPubkeys: z
+    .array(NostrPubkeySchema)
+    .default([])
+    .transform((pubkeys) => [...new Set(pubkeys)])
+    .describe(
+      "Nostr npubs or hex pubkeys prohibited from uploading through the upload, mirror, and media endpoints. Reads, listing, and owner deletes remain available.",
     ),
 });
 
@@ -458,6 +478,9 @@ const LandingSchema = z.object({
   title: z.string().default("Blossom Server").describe(
     "Page title displayed in <title> and <h1> on the landing page.",
   ),
+  showStats: z.boolean().default(true).describe(
+    "Show the blob count, storage used, and 24h uploads on the landing page.",
+  ),
 });
 
 const ReportSchema = z.object({
@@ -526,6 +549,95 @@ const PruneSchema = z.object({
     ),
 });
 
+const ModerationSchema = z.object({
+  enabled: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Enable background moderation for public image and video blobs. Moderation never runs in the upload request path and never blocks an accepted upload.",
+    ),
+  scanner: z
+    .object({
+      command: z
+        .string()
+        .min(1)
+        .default("python3")
+        .describe(
+          "Executable used to scan a materialized image or extracted video frame.",
+        ),
+      args: z
+        .array(z.string())
+        .default(["scripts/nsfw_scan.py"])
+        .describe(
+          "Arguments passed to the scanner command before the file path. The scanner must print one JSON result to stdout.",
+        ),
+    })
+    .default({ command: "python3", args: ["scripts/nsfw_scan.py"] })
+    .describe(
+      "External scanner process. The repository includes scripts/nsfw_scan.py for NudeNet.",
+    ),
+  threshold: z
+    .number()
+    .min(0)
+    .max(1)
+    .default(0.8)
+    .describe(
+      "Maximum explicit-content score that will be quarantined or deleted. Higher values reduce false positives.",
+    ),
+  scanImages: z.boolean().default(true).describe(
+    "Scan blobs whose stored MIME type starts with image/.",
+  ),
+  scanVideos: z.boolean().default(true).describe(
+    "Scan representative frames from blobs whose stored MIME type starts with video/.",
+  ),
+  videoFrames: z
+    .number()
+    .int()
+    .min(1)
+    .max(30)
+    .default(3)
+    .describe(
+      "Number of evenly spaced representative frames extracted from each video.",
+    ),
+  maxScanBytes: z
+    .number()
+    .int()
+    .min(0)
+    .default(512 * 1024 * 1024)
+    .describe(
+      "Maximum public media blob size to scan. Larger blobs are marked approved with a skipped detail so background moderation does not consume unbounded disk and CPU. 0 removes the limit.",
+    ),
+  concurrency: z
+    .number()
+    .int()
+    .min(1)
+    .max(16)
+    .default(1)
+    .describe(
+      "Number of moderation jobs allowed to run at once. Keep this low because inference is CPU-intensive.",
+    ),
+  pollIntervalMs: z
+    .number()
+    .int()
+    .min(500)
+    .default(5_000)
+    .describe("Delay between moderation queue polls when no work remains."),
+  timeoutMs: z
+    .number()
+    .int()
+    .min(1_000)
+    .default(120_000)
+    .describe(
+      "Maximum runtime for one scanner process, including all frames in a video.",
+    ),
+  onFlag: z
+    .enum(["quarantine", "delete"])
+    .default("quarantine")
+    .describe(
+      'Action for matching public media. "quarantine" hides it from public GET/HEAD and leaves it visible to the admin; "delete" removes it from storage and the database.',
+    ),
+});
+
 export const DatabaseSchema = z.object({
   path: z
     .string()
@@ -545,6 +657,20 @@ export const DatabaseSchema = z.object({
 });
 
 export type DatabaseConfig = z.infer<typeof DatabaseSchema>;
+
+const StoragePlansSchema = z.object({
+  enabled: z.boolean().default(false),
+  serverLimitBytes: z.number().int().positive().optional(),
+  freeProtectedBytes: z.number().int().nonnegative().default(100_000_000),
+  freeTotalBytes: z.number().int().positive().default(500_000_000),
+  lnbits: z.object({
+    url: z.url({ protocol: /^https?$/ }),
+    invoiceKey: z.string().regex(/^[a-fA-F0-9]{32}$/),
+  }).optional(),
+}).refine((value) => value.freeProtectedBytes <= value.freeTotalBytes, {
+  path: ["freeProtectedBytes"],
+  message: "Protected storage must fit inside the total storage limit",
+});
 
 export const ConfigSchema = z
   .object({
@@ -577,6 +703,7 @@ export const ConfigSchema = z
     storage: StorageSchema.optional()
       .transform((v) => v ?? StorageSchema.parse({}))
       .describe("Blob storage configuration."),
+    storagePlans: StoragePlansSchema.optional().transform((value) => value ?? StoragePlansSchema.parse({})),
     upload: UploadSchema.optional()
       .transform((v) => v ?? UploadSchema.parse({}))
       .describe("Upload endpoint settings (BUD-02 / BUD-06)."),
@@ -606,6 +733,30 @@ export const ConfigSchema = z
     report: ReportSchema.optional()
       .transform((v) => v ?? ReportSchema.parse({}))
       .describe("Blob report endpoint settings (BUD-09)."),
+    moderation: ModerationSchema.optional()
+      .transform((v) => v ?? ModerationSchema.parse({}))
+      .describe(
+        "Asynchronous public image/video moderation. Encrypted, application/octet-stream, and non-media blobs pass through without scanning.",
+      ),
+  })
+  .superRefine((config, ctx) => {
+    if (!config.storagePlans.enabled) return;
+    for (const route of ["upload", "mirror", "media"] as const) {
+      if (config[route].enabled && !config[route].requireAuth) {
+        ctx.addIssue({
+          code: "custom",
+          path: [route, "requireAuth"],
+          message: "Storage plans require authenticated writes",
+        });
+      }
+    }
+    if (!config.delete.requireAuth) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["delete", "requireAuth"],
+        message: "Storage plans require authenticated deletes",
+      });
+    }
   })
   .transform((raw) => {
     // Merge deprecated databasePath into the database section.
@@ -625,3 +776,4 @@ export type ImageOptimizeConfig = z.infer<typeof ImageOptimizeSchema>;
 export type VideoOptimizeConfig = z.infer<typeof VideoOptimizeSchema>;
 export type ThumbnailConfig = z.infer<typeof ThumbnailSchema>;
 export type MediaConfig = z.infer<typeof MediaSchema>;
+export type ModerationConfig = z.infer<typeof ModerationSchema>;

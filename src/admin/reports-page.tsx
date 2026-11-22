@@ -116,7 +116,7 @@ export const ReportsPage: FC<ReportsPageProps> = async (
                     key={report.id}
                     class="hover:bg-gray-900 transition-colors"
                   >
-                    <Td mono>
+                    <Td label="ID" mono>
                       <a
                         href={`/admin/reports/${report.id}`}
                         class="text-purple-400 hover:text-purple-300 hover:underline"
@@ -124,7 +124,7 @@ export const ReportsPage: FC<ReportsPageProps> = async (
                         #{report.id}
                       </a>
                     </Td>
-                    <Td>
+                    <Td label="Type">
                       {report.type
                         ? (
                           <Badge color={reportTypeColor(report.type)}>
@@ -133,7 +133,7 @@ export const ReportsPage: FC<ReportsPageProps> = async (
                         )
                         : <span class="text-gray-600">—</span>}
                     </Td>
-                    <Td mono>
+                    <Td label="Blob" mono>
                       <a
                         href={`/admin/blobs/${report.blob}`}
                         class="text-purple-400 hover:text-purple-300 hover:underline"
@@ -142,12 +142,12 @@ export const ReportsPage: FC<ReportsPageProps> = async (
                         {truncateHash(report.blob)}
                       </a>
                     </Td>
-                    <Td mono>
+                    <Td label="Reporter" mono>
                       <span title={report.reporter} class="text-gray-300">
                         {truncateHash(report.reporter)}
                       </span>
                     </Td>
-                    <Td>
+                    <Td label="Content">
                       <span
                         class="text-gray-400 max-w-xs truncate block"
                         title={report.content}
@@ -155,9 +155,9 @@ export const ReportsPage: FC<ReportsPageProps> = async (
                         {report.content || <em class="text-gray-600">no content</em>}
                       </span>
                     </Td>
-                    <Td>{formatDate(report.created)}</Td>
-                    <Td>
-                      <div class="flex gap-2 flex-wrap">
+                    <Td label="Date">{formatDate(report.created)}</Td>
+                    <Td label="Actions">
+                      <div class="flex justify-end gap-2 flex-wrap">
                         <SecondaryButton
                           onclick={`adminAction('${dismissUrl}','POST','Dismiss report #${report.id}?')`}
                         >

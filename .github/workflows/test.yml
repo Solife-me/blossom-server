@@ -22,6 +22,9 @@ jobs:
           deno-version: v2.x
           cache: true
 
+      - name: Verify runtime TLS trust store
+        run: deno task check:runtime
+
       - name: Build UI assets
         run: deno task build
 

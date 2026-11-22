@@ -54,6 +54,7 @@ export function randomPassword(length = 20): string {
 export function buildBlossomConfig(
   settings: StartOSSettings,
   dashboardGeneratedPassword?: string,
+  lnbitsUrl?: string,
 ): Record<string, unknown> {
   const dashboardEnabled = booleanOrDefault(settings.dashboard.enabled, false)
   const dashboardPassword =
@@ -65,18 +66,36 @@ export function buildBlossomConfig(
     host: '0.0.0.0',
     port: 3000,
     database: {
-      path: '/data/sqlite.db',
+      path: '/data/data/sqlite.db',
     },
     storage: {
       backend: 'local',
       local: {
-        dir: '/data/blobs',
+        dir: '/data/data/blobs',
       },
       rules: settings.storage.rules.map((rule) => cleanRule(rule)),
       removeWhenNoOwners: booleanOrDefault(
         settings.storage['remove-when-no-owners'],
         false,
       ),
+    },
+    storagePlans: {
+      enabled: settings.storage['enable-storage-plans'],
+      freeProtectedBytes: settings.storage['protected-per-user-mb'] * 1_000_000,
+      freeTotalBytes: settings.storage['total-per-user-mb'] * 1_000_000,
+      serverLimitBytes:
+        positiveIntegerOrDefault(settings.storage['total-limit-gb'], 500) *
+        1_000_000_000,
+      ...(settings.storage['enable-storage-plans'] &&
+      lnbitsUrl &&
+      settings.storage['lnbits-invoice-key']
+        ? {
+            lnbits: {
+              url: lnbitsUrl,
+              invoiceKey: settings.storage['lnbits-invoice-key'],
+            },
+          }
+        : {}),
     },
     upload: {
       enabled: booleanOrDefault(settings.upload.enabled, true),
@@ -89,6 +108,9 @@ export function buildBlossomConfig(
         settings.upload['require-pubkey-in-rule'],
         false,
       ),
+      blockedPubkeys: settings.upload['blocked-pubkeys']
+        .map((pubkey) => asString(pubkey))
+        .filter(Boolean),
     },
     mirror: {
       enabled: booleanOrDefault(settings.mirror.enabled, true),
@@ -121,11 +143,12 @@ export function buildBlossomConfig(
         true,
       ),
       maxSize: bytesFromMiB(settings.media['max-size-mib'], 1024),
-      tmpDir: '/data/media-tmp',
+      tmpDir: '/data/data/media-tmp',
     },
     landing: {
       enabled: booleanOrDefault(settings.landing.enabled, true),
       title: asString(settings.landing.title) || 'Blossom Server',
+      showStats: booleanOrDefault(settings.landing['show-stats'], true),
     },
     dashboard: dashboardEnabled
       ? {
@@ -138,6 +161,30 @@ export function buildBlossomConfig(
         },
     report: {
       enabled: booleanOrDefault(settings.report.enabled, true),
+    },
+    moderation: {
+      enabled: booleanOrDefault(settings.moderation.enabled, true),
+      scanner: {
+        command: '/opt/nsfw/bin/python3',
+        args: ['/app/scripts/nsfw_scan.py'],
+      },
+      threshold:
+        typeof settings.moderation.threshold === 'number'
+          ? settings.moderation.threshold
+          : 0.8,
+      scanImages: booleanOrDefault(settings.moderation['scan-images'], true),
+      scanVideos: booleanOrDefault(settings.moderation['scan-videos'], true),
+      videoFrames: positiveIntegerOrDefault(
+        settings.moderation['video-frames'],
+        3,
+      ),
+      maxScanBytes: bytesFromMiB(settings.moderation['max-scan-mib'], 512),
+      concurrency: 1,
+      pollIntervalMs: 5000,
+      timeoutMs: 120000,
+      onFlag: booleanOrDefault(settings.moderation['auto-delete'], false)
+        ? 'delete'
+        : 'quarantine',
     },
     prune: {
       initialDelayMs:

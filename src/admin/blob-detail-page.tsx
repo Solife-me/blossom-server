@@ -75,7 +75,7 @@ export const BlobDetailPage: FC<BlobDetailPageProps> = async (
 
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Metadata card */}
-        <div class="bg-gray-900 border border-gray-800 rounded-lg p-5 space-y-4">
+        <div class="bg-gray-900 border border-gray-800 rounded-lg p-4 space-y-4 sm:p-5">
           <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">
             Details
           </h2>
@@ -122,12 +122,12 @@ export const BlobDetailPage: FC<BlobDetailPageProps> = async (
             </div>
           </dl>
 
-          <div class="pt-2 flex gap-2">
+          <div class="pt-2 flex flex-wrap gap-2">
             <a
               href={blobUrl}
               target="_blank"
               rel="noopener noreferrer"
-              class="inline-flex items-center px-3 py-1.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs transition-colors border border-gray-700"
+              class="inline-flex min-h-11 items-center px-3 py-2 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs transition-colors border border-gray-700 sm:min-h-0 sm:py-1.5"
             >
               View raw ↗
             </a>
@@ -140,7 +140,7 @@ export const BlobDetailPage: FC<BlobDetailPageProps> = async (
         </div>
 
         {/* Preview card */}
-        <div class="bg-gray-900 border border-gray-800 rounded-lg p-5">
+        <div class="bg-gray-900 border border-gray-800 rounded-lg p-4 sm:p-5">
           <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider mb-4">
             Preview
           </h2>

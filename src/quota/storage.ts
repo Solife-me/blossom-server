@@ -1,0 +1,269 @@
+import type { Client } from "@libsql/client";
+import type { Config } from "../config/schema.ts";
+import { type BlobRecord, getBlob, insertBlob, isOwner } from "../db/blobs.ts";
+import { mimeMatchesRule, parseDuration } from "../prune/rules.ts";
+import type { IBlobStorage } from "../storage/interface.ts";
+import { mimeToExt } from "../utils/mime.ts";
+
+export const HASH_RE = /^[0-9a-f]{64}$/;
+export const MB = 1_000_000;
+export const GB = 1_000 * MB;
+export const DEFAULT_SERVER_LIMIT = 500 * GB;
+const DAY = 86_400;
+export const YEAR = 365 * DAY;
+
+export type RetentionMode = "standard" | "protected" | "prefer-protected";
+
+export class StoragePolicyError extends Error {
+  constructor(public readonly code: "quota_exceeded" | "protected_quota_exceeded" | "server_capacity" | "upload_retry") {
+    super(
+      {
+        quota_exceeded: "Your total storage limit would be exceeded",
+        protected_quota_exceeded: "This file does not fit in your protected storage",
+        server_capacity: "The server has reached its storage capacity",
+        upload_retry: "The blob changed during upload. Please retry",
+      }[code],
+    );
+  }
+}
+
+const mutations = new WeakMap<Client, Promise<void>>();
+
+export async function withBlobMutation<T>(db: Client, callback: () => Promise<T>): Promise<T> {
+  const previous = mutations.get(db);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  mutations.set(db, promise);
+  try {
+    await previous;
+    return await callback();
+  } finally {
+    resolve();
+    if (mutations.get(db) === promise) mutations.delete(db);
+  }
+}
+
+export function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+export function serverStorageLimit(config: Config): number | undefined {
+  return config.storagePlans.serverLimitBytes ?? (config.storagePlans.enabled ? DEFAULT_SERVER_LIMIT : undefined);
+}
+
+interface Allowance {
+  totalUsed: number;
+  protectedUsed: number;
+  permanentExtra: number;
+  paid: { bytes: number; paidThrough: number }[];
+}
+
+async function allowance(db: Client, pubkey: string, now: number): Promise<Allowance> {
+  const [usage, grants, orders] = await db.batch([
+    {
+      sql: `SELECT COALESCE(SUM(b.size), 0) AS total_used,
+        COALESCE(SUM(CASE WHEN o.protected_until > ? THEN b.size ELSE 0 END), 0) AS protected_used
+        FROM owners o JOIN blobs b ON b.sha256 = o.blob WHERE o.pubkey = ?`,
+      args: [now, pubkey],
+    },
+    { sql: "SELECT bytes FROM quota_grants WHERE pubkey = ?", args: [pubkey] },
+    { sql: "SELECT bytes, paid_through FROM quota_orders WHERE pubkey = ? AND paid_through > ? ORDER BY paid_through DESC", args: [pubkey, now] },
+  ], "read");
+  return {
+    totalUsed: Number(usage.rows[0].total_used),
+    protectedUsed: Number(usage.rows[0].protected_used),
+    permanentExtra: Number(grants.rows[0]?.bytes ?? 0),
+    paid: orders.rows.map((row) => ({ bytes: Number(row.bytes), paidThrough: Number(row.paid_through) })),
+  };
+}
+
+export async function storedBytes(db: Client): Promise<number> {
+  const result = await db.execute("SELECT bytes AS used FROM stored_byte_counter WHERE id = 1");
+  return Number(result.rows[0].used);
+}
+
+export async function storageUsage(db: Client, config: Config, pubkey: string, now = nowSeconds()) {
+  const current = await allowance(db, pubkey, now);
+  const extra = current.paid.reduce((sum, grant) => sum + grant.bytes, current.permanentExtra);
+  return {
+    protected: { usedBytes: current.protectedUsed, limitBytes: config.storagePlans.freeProtectedBytes + extra },
+    total: { usedBytes: current.totalUsed, limitBytes: config.storagePlans.freeTotalBytes + extra },
+    permanentExtraBytes: current.permanentExtra,
+    paidStorage: current.paid,
+    protectionSeconds: YEAR,
+  };
+}
+
+function protectionDate(config: Config, current: Allowance, requiredBytes: number, now: number): number | undefined {
+  let available = config.storagePlans.freeProtectedBytes + current.permanentExtra;
+  if (requiredBytes <= available) return now + YEAR;
+
+  for (const grant of current.paid) {
+    available += grant.bytes;
+    if (requiredBytes <= available) return Math.min(now + YEAR, grant.paidThrough);
+  }
+}
+
+async function ownership(db: Client, pubkey: string, hash: string) {
+  const result = await db.execute({
+    sql: "SELECT b.size, o.protected_until FROM owners o JOIN blobs b ON b.sha256 = o.blob WHERE o.pubkey = ? AND o.blob = ?",
+    args: [pubkey, hash],
+  });
+  return result.rows[0];
+}
+
+export async function hasActiveProtection(db: Client, hash: string, now: number): Promise<boolean> {
+  const result = await db.execute({
+    sql: "SELECT 1 FROM owners WHERE blob = ? AND protected_until > ? LIMIT 1",
+    args: [hash, now],
+  });
+  return result.rows.length > 0;
+}
+
+export interface Retention {
+  tier: "standard" | "protected";
+  protectedUntil: number | null;
+}
+
+function retention(date?: number | null): Retention {
+  return { tier: date ? "protected" : "standard", protectedUntil: date ?? null };
+}
+
+export async function checkUploadQuota(
+  db: Client,
+  config: Config,
+  pubkey: string,
+  size: number,
+  existing: Pick<BlobRecord, "sha256" | "size"> | null,
+  mode: RetentionMode,
+): Promise<Retention> {
+  const limit = serverStorageLimit(config);
+  if (limit !== undefined && !existing && size > limit - await storedBytes(db)) throw new StoragePolicyError("server_capacity");
+  if (!config.storagePlans.enabled) return retention();
+
+  const now = nowSeconds();
+  const owner = existing && await ownership(db, pubkey, existing.sha256);
+  if (owner && Number(owner.protected_until) > now) return retention(Number(owner.protected_until));
+  if (owner && mode === "standard") return retention();
+  const account = await allowance(db, pubkey, now);
+  if (!owner) {
+    const totalLimit = account.paid.reduce((sum, grant) => sum + grant.bytes, config.storagePlans.freeTotalBytes + account.permanentExtra);
+    if (account.totalUsed + (existing?.size ?? size) > totalLimit) throw new StoragePolicyError("quota_exceeded");
+  }
+  if (mode === "standard") return retention();
+
+  const date = protectionDate(config, account, account.protectedUsed + (existing?.size ?? size), now);
+  if (!date && mode === "protected") throw new StoragePolicyError("protected_quota_exceeded");
+  return retention(date);
+}
+
+export async function renewProtection(db: Client, config: Config, pubkey: string, hash: string): Promise<Retention | null> {
+  return await withBlobMutation(db, async () => {
+    const now = nowSeconds();
+    const owner = await ownership(db, pubkey, hash);
+    if (!owner) return null;
+    const previous = Number(owner.protected_until);
+    const active = previous > now;
+    if (previous > now + 30 * DAY) return retention(previous);
+
+    const account = await allowance(db, pubkey, now);
+    const date = protectionDate(config, account, account.protectedUsed + (active ? 0 : Number(owner.size)), now);
+    if (!date) throw new StoragePolicyError("protected_quota_exceeded");
+    if (date <= previous) return retention(previous);
+
+    await db.execute({ sql: "UPDATE owners SET protected_until = ? WHERE blob = ? AND pubkey = ?", args: [date, hash, pubkey] });
+    return retention(date);
+  });
+}
+
+export async function saveBlob(
+  db: Client,
+  storage: IBlobStorage,
+  config: Config,
+  blob: BlobRecord,
+  pubkey: string | undefined,
+  options: { mode?: RetentionMode; commit?: (ext: string) => Promise<void>; discard?: () => Promise<unknown> } = {},
+): Promise<{ blob: BlobRecord; existed: boolean; retention: Retention }> {
+  if (serverStorageLimit(config) === undefined && !config.storagePlans.enabled) {
+    if (options.commit) {
+      await options.commit(mimeToExt(blob.type));
+      await insertBlob(db, blob, pubkey ?? "anonymous");
+    } else if (pubkey && !(await isOwner(db, blob.sha256, pubkey))) {
+      await insertBlob(db, blob, pubkey);
+    }
+    return { blob, existed: !options.commit, retention: retention() };
+  }
+
+  // Serialize final admission and storage mutation. Verification and staging run outside this lock.
+  return await withBlobMutation(db, async () => {
+    const existing = await getBlob(db, blob.sha256);
+    if (!existing && !options.commit) throw new StoragePolicyError("upload_retry");
+    const record = existing ?? blob;
+    const owner = pubkey ?? "anonymous";
+    const decision = await checkUploadQuota(db, config, owner, record.size, existing, options.mode ?? "standard");
+    const ext = mimeToExt(record.type);
+    const write = !existing || (options.commit && !(await storage.has(record.sha256, ext)));
+    if (write) await options.commit!(ext);
+    else await options.discard?.();
+
+    try {
+      if (pubkey || !existing) await insertBlob(db, record, owner, decision.protectedUntil ?? undefined);
+      if (existing && decision.protectedUntil) {
+        await db.execute({
+          sql: "UPDATE owners SET protected_until = MAX(COALESCE(protected_until, 0), ?) WHERE blob = ? AND pubkey = ?",
+          args: [decision.protectedUntil, record.sha256, owner],
+        });
+      }
+    } catch (err) {
+      if (!existing && write) await storage.remove(record.sha256, ext).catch((error) => console.error("Failed to remove unindexed blob:", error));
+      throw err;
+    }
+    return { blob: record, existed: !!existing, retention: decision };
+  });
+}
+
+export async function checkPhysicalCapacity(db: Client, config: Config, hash: string, size: number): Promise<void> {
+  const limit = serverStorageLimit(config);
+  if (limit !== undefined && !(await getBlob(db, hash)) && size > limit - await storedBytes(db)) {
+    throw new StoragePolicyError("server_capacity");
+  }
+}
+
+function configuredInactivity(expiration: string | undefined): number | null {
+  if (!expiration) return null;
+  try {
+    return parseDuration(expiration);
+  } catch {
+    // The prune engine also skips invalid durations.
+    return null;
+  }
+}
+
+export async function listStorageBlobs(db: Client, config: Config, pubkey: string, limit: number, cursor?: { uploaded: number; hash: string }) {
+  const result = await db.execute({
+    sql: `SELECT b.sha256, b.size, b.type, b.uploaded, o.protected_until, a.timestamp,
+        (SELECT GROUP_CONCAT(pubkey) FROM owners AS all_owners WHERE all_owners.blob = b.sha256) AS owner_keys
+        FROM owners o JOIN blobs b ON b.sha256 = o.blob LEFT JOIN accessed a ON a.blob = b.sha256
+        WHERE o.pubkey = ? ${cursor ? "AND (b.uploaded < ? OR (b.uploaded = ? AND b.sha256 > ?))" : ""}
+        ORDER BY b.uploaded DESC, b.sha256 LIMIT ?`,
+    args: [pubkey, ...(cursor ? [cursor.uploaded, cursor.uploaded, cursor.hash] : []), limit],
+  });
+  const now = nowSeconds();
+  return result.rows.map((row) => {
+    const type = row.type === null ? null : String(row.type);
+    const uploaded = Number(row.uploaded);
+    const ownerKeys = String(row.owner_keys).split(",");
+    const rule = config.storage.rules.find((rule) =>
+      mimeMatchesRule(type, rule.type) && (!rule.pubkeys?.length || rule.pubkeys.some((key) => ownerKeys.includes(key)))
+    );
+    const protectedUntil = Number(row.protected_until);
+    return {
+      sha256: String(row.sha256),
+      size: Number(row.size),
+      type,
+      uploaded,
+      lastAccessed: Number(row.timestamp ?? uploaded),
+      standardInactivitySeconds: configuredInactivity(rule?.expiration),
+      ...retention(protectedUntil > now ? protectedUntil : null),
+    };
+  });
+}

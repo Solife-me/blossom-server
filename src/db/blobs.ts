@@ -66,6 +66,7 @@ export async function insertBlob(
   db: Client,
   blob: BlobRecord,
   uploaderPubkey: string,
+  protectedUntil?: number,
 ): Promise<void> {
   await db.batch(
     [
@@ -80,11 +81,14 @@ export async function insertBlob(
         ],
       },
       {
-        sql: `INSERT OR IGNORE INTO owners (blob, pubkey) VALUES (?, ?)`,
-        args: [blob.sha256, uploaderPubkey],
+        sql: protectedUntil === undefined
+          ? "INSERT OR IGNORE INTO owners (blob, pubkey) VALUES (?, ?)"
+          : "INSERT OR IGNORE INTO owners (blob, pubkey, protected_until) VALUES (?, ?, ?)",
+        args: protectedUntil === undefined ? [blob.sha256, uploaderPubkey] : [blob.sha256, uploaderPubkey, protectedUntil],
       },
       {
-        sql: `INSERT OR REPLACE INTO accessed (blob, timestamp) VALUES (?, ?)`,
+        sql: `INSERT INTO accessed (blob, timestamp) VALUES (?, ?)
+              ON CONFLICT (blob) DO UPDATE SET timestamp = MAX(timestamp, excluded.timestamp)`,
         args: [blob.sha256, blob.uploaded],
       },
     ],
@@ -317,6 +321,14 @@ export async function getMediaThumbnailsForParent(
 }
 
 /** Check whether a pubkey is an owner of a blob. */
+export async function isReferencedThumbnail(db: Client, hash: string): Promise<boolean> {
+  const result = await db.execute({
+    sql: "SELECT 1 FROM media_thumbnails WHERE thumbnail_sha256 = ? LIMIT 1",
+    args: [hash],
+  });
+  return result.rows.length > 0;
+}
+
 export async function isOwner(
   db: Client,
   sha256: string,

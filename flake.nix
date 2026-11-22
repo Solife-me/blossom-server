@@ -85,7 +85,10 @@
         _system: pkgs: {
           default = pkgs.mkShell {
             packages = [
-              pkgs.deno
+              # Deno runtime selection — warns when nixpkgs ships a Deno that
+              # still trusts the certificate roots affected by the October 2026
+              # intermediate CA key compromise. See nix/deno.nix.
+              (import ./nix/deno.nix { inherit pkgs; }).deno
             ]
             ++ [ pkgs.ffmpeg ];
 

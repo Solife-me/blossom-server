@@ -6,9 +6,15 @@
 let
   inherit (pkgs) lib;
 
+  # Deno runtime selection — warns when nixpkgs ships a Deno that still trusts
+  # the certificate roots affected by the October 2026 intermediate CA key
+  # compromise. See nix/deno.nix.
+  denoRuntime = (import ./deno.nix { inherit pkgs; }).deno;
+
   clientBundle = pkgs.buildDenoBundle {
     pname = "blossom-server-client";
     inherit version src;
+    deno = denoRuntime;
 
     configFile = "src/landing/client/deno.json";
     lockFile = "src/landing/client/deno.lock";
@@ -39,6 +45,7 @@ let
     inherit version src;
 
     entrypoint = "main.ts";
+    deno = denoRuntime;
     denoDepsHash = "sha256-LaV+xImSqlEx0YZKOEIse0/LHHDdNauLGgR9VtTpzzs=";
     runtimeInputs = [ pkgs.ffmpeg ];
     runFlags = [

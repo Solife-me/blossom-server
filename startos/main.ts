@@ -16,9 +16,31 @@ export const main = sdk.setupMain(async ({ effects }) => {
       .read((value) => value.dashboardGeneratedPassword)
       .const(effects)) ?? ''
 
+  let lnbitsUrl: string | undefined
+  if (
+    settings.storage['enable-storage-plans'] &&
+    settings.storage['lnbits-invoice-key']
+  ) {
+    const address = await sdk.host
+      .getBridgeAddress(effects, {
+        packageId: 'lnbits',
+        hostId: 'main',
+        internalPort: 5000,
+        ssl: false,
+      })
+      .const()
+    if (address) lnbitsUrl = `http://${address}`
+    else
+      console.warn(
+        i18n(
+          'LNbits is unavailable. Storage checkout will be disabled until the local service is reachable.',
+        ),
+      )
+  }
+
   await blossomConfigYaml.write(
     effects,
-    buildBlossomConfig(settings, generatedPassword),
+    buildBlossomConfig(settings, generatedPassword, lnbitsUrl),
     { allowWriteAfterConst: true },
   )
 

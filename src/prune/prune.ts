@@ -15,15 +15,19 @@
  *   - Returns a summary { deleted, errors } rather than silently swallowing errors
  */
 
+import { hasActiveProtection, withBlobMutation } from "../quota/storage.ts";
 import type { Client } from "@libsql/client";
 import type { StorageRule } from "../config/schema.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
 import {
   type BlobPruneRecord,
+  countOwners,
   deleteBlob,
+  getBlob,
   getBlobsForPrune,
   getMediaThumbnailsForParent,
   getOwnerlessBlobCandidates,
+  isReferencedThumbnail,
   type OwnerlessScanRecord,
   type PruneCursor,
   type PruneSource,
@@ -177,16 +181,20 @@ export async function pruneStorage(
 
       if (lastSeen < cutoffSeconds) {
         try {
-          const ext = mimeToExt(row.type);
-          const thumbnails = await getMediaThumbnailsForParent(db, row.sha256);
-          await deleteBlob(db, row.sha256); // FK cascade removes owners + accessed rows
-          await storage.remove(row.sha256, ext);
-          for (const thumbnail of thumbnails) {
-            await deleteBlob(db, thumbnail.sha256);
-            await storage.remove(thumbnail.sha256, mimeToExt(thumbnail.type));
+          await withBlobMutation(db, async () => {
+            if (!(await getBlob(db, row.sha256)) || await hasActiveProtection(db, row.sha256, now)) return;
+            const ext = mimeToExt(row.type);
+            const thumbnails = await getMediaThumbnailsForParent(db, row.sha256);
+            await deleteBlob(db, row.sha256); // FK cascade removes owners + accessed rows
+            await storage.remove(row.sha256, ext);
+            for (const thumbnail of thumbnails) {
+              if (await countOwners(db, thumbnail.sha256) || await isReferencedThumbnail(db, thumbnail.sha256)) continue;
+              await deleteBlob(db, thumbnail.sha256);
+              await storage.remove(thumbnail.sha256, mimeToExt(thumbnail.type));
+              deleted++;
+            }
             deleted++;
-          }
-          deleted++;
+          });
         } catch (err) {
           console.warn(`[prune] Failed to delete blob ${row.sha256}:`, err);
           errors++;
@@ -211,16 +219,20 @@ export async function pruneStorage(
       checked.add(row.sha256);
 
       try {
-        const ext = mimeToExt(row.type);
-        const thumbnails = await getMediaThumbnailsForParent(db, row.sha256);
-        await deleteBlob(db, row.sha256);
-        await storage.remove(row.sha256, ext); // fixes legacy bug: file was never removed
-        for (const thumbnail of thumbnails) {
-          await deleteBlob(db, thumbnail.sha256);
-          await storage.remove(thumbnail.sha256, mimeToExt(thumbnail.type));
+        await withBlobMutation(db, async () => {
+          if (!(await getBlob(db, row.sha256)) || await countOwners(db, row.sha256)) return;
+          const ext = mimeToExt(row.type);
+          const thumbnails = await getMediaThumbnailsForParent(db, row.sha256);
+          await deleteBlob(db, row.sha256);
+          await storage.remove(row.sha256, ext); // fixes legacy bug: file was never removed
+          for (const thumbnail of thumbnails) {
+            if (await countOwners(db, thumbnail.sha256) || await isReferencedThumbnail(db, thumbnail.sha256)) continue;
+            await deleteBlob(db, thumbnail.sha256);
+            await storage.remove(thumbnail.sha256, mimeToExt(thumbnail.type));
+            deleted++;
+          }
           deleted++;
-        }
-        deleted++;
+        });
       } catch (err) {
         console.warn(
           `[prune] Failed to delete ownerless blob ${row.sha256}:`,
