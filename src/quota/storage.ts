@@ -11,6 +11,7 @@ export const GB = 1_000 * MB;
 export const DEFAULT_SERVER_LIMIT = 500 * GB;
 const DAY = 86_400;
 export const YEAR = 365 * DAY;
+const RENEWAL_WINDOW = 90 * DAY;
 
 export type RetentionMode = "standard" | "protected" | "prefer-protected";
 
@@ -163,7 +164,7 @@ export async function renewProtection(db: Client, config: Config, pubkey: string
     if (!owner) return null;
     const previous = Number(owner.protected_until);
     const active = previous > now;
-    if (previous > now + 30 * DAY) return retention(previous);
+    if (previous > now + RENEWAL_WINDOW) return retention(previous);
 
     const account = await allowance(db, pubkey, now);
     const date = protectionDate(config, account, account.protectedUsed + (active ? 0 : Number(owner.size)), now);

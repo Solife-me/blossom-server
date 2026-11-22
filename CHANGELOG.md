@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 6.5.0:6 - 2026-11-22
+
+### Patch Changes
+
+- Open blob protection renewal 90 days before expiration.
+
 ## 6.5.0:5 - 2026-11-20
 
 ### Minor Changes

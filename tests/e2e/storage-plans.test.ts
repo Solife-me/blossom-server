@@ -110,6 +110,20 @@ Deno.test({
       assertEquals(duplicate.headers.get("X-Blossom-Protected-Until"), protectedUntil);
       assertEquals((await upload(second, "first")).status, 200);
 
+      const protectionPath = `/blobs/${sha256}/protection`;
+      const setProtection = (key: Uint8Array, until: number) =>
+        db.execute({ sql: "UPDATE owners SET protected_until = ? WHERE blob = ? AND pubkey = ?", args: [until, sha256, getPublicKey(key)] });
+      const tooEarly = NOW() + 91 * 86_400;
+      await setProtection(auth, tooEarly);
+      assertEquals(await (await api(auth, "PUT", protectionPath)).json(), { tier: "protected", protectedUntil: tooEarly });
+      const windowOpens = NOW();
+      await setProtection(auth, windowOpens + 90 * 86_400);
+      const renewal = await api(auth, "PUT", protectionPath);
+      assertEquals(renewal.status, 200);
+      const renewed = await renewal.json();
+      assertEquals(renewed.tier, "protected");
+      assert(renewed.protectedUntil >= windowOpens + 365 * 86_400);
+
       const refused = await upload(auth, "second", "protected");
       assertEquals(refused.status, 429);
       assertEquals(refused.headers.get("X-Blossom-Storage-Error"), "protected_quota_exceeded");
@@ -117,6 +131,10 @@ Deno.test({
       assertEquals(fallback.status, 201);
       assertEquals(fallback.headers.get("X-Blossom-Retention"), "standard");
       assertEquals((await upload(auth, "xx")).headers.get("X-Blossom-Storage-Error"), "quota_exceeded");
+      const standardHash = (await fallback.json()).sha256;
+      const quotaRefusal = await api(auth, "PUT", `/blobs/${standardHash}/protection`);
+      assertEquals(quotaRefusal.status, 429);
+      assertEquals((await quotaRefusal.json()).code, "protected_quota_exceeded");
 
       const list = await (await api(auth, "GET", "/blobs?limit=1")).json();
       assertEquals(list.blobs.length, 1);
@@ -207,6 +225,12 @@ Deno.test({
       assertEquals((await secondSettlement.json()).paidThrough, purchase.paidThrough);
       const secondUsage = await (await api(second, "GET", "")).json();
       assertEquals(secondUsage.protected.limitBytes, 500_000_005);
+      config.storagePlans.freeProtectedBytes = 0;
+      await setProtection(second, NOW() + 5 * 86_400);
+      const paidProtection = await api(second, "PUT", protectionPath);
+      assertEquals(paidProtection.status, 200);
+      assertEquals(await paidProtection.json(), { tier: "protected", protectedUntil: purchase.paidThrough });
+      config.storagePlans.freeProtectedBytes = 5;
       assertEquals((await app.request(ORIGIN + "/admin/storage")).status, 401);
       const dashboard = await app.request(ORIGIN + "/admin/storage", {
         headers: { Authorization: "Basic " + btoa("admin:test-only") },

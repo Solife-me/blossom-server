@@ -1,18 +1,16 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '6.5.0:5',
+  version: '6.5.0:6',
   releaseNotes: {
-    en_US:
-      'Configure multiple paid storage tiers with monthly or yearly USD prices. View active subscribers and their npubs in Blossom Admin. Adjust the protected and total storage allowances per user in StartOS Actions.',
+    en_US: 'Renew protection for attachments up to 90 days before it expires.',
     es_ES:
-      'Configura varios planes de almacenamiento de pago con precios mensuales o anuales en USD. Consulta los suscriptores activos y sus npubs en Blossom Admin. Ajusta las cuotas de almacenamiento protegido y total por usuario en las acciones de StartOS.',
+      'Renueva la protección de los archivos adjuntos hasta 90 días antes de que caduque.',
     de_DE:
-      'Richte mehrere kostenpflichtige Speicherpläne mit Monats- oder Jahrespreisen in USD ein. Aktive Abonnenten und ihre npubs sind in Blossom Admin sichtbar. Passe die Limits für geschützten und gesamten Speicher pro Benutzer in den StartOS-Aktionen an.',
-    pl_PL:
-      'Skonfiguruj kilka płatnych planów pamięci z cenami miesięcznymi lub rocznymi w USD. Zobacz aktywnych subskrybentów i ich klucze npub w Blossom Admin. Ustaw limity pamięci chronionej i całkowitej dla użytkowników w akcjach StartOS.',
+      'Verlängere den Schutz für Anhänge bis zu 90 Tage vor seinem Ablauf.',
+    pl_PL: 'Odnów ochronę załączników do 90 dni przed jej wygaśnięciem.',
     fr_FR:
-      'Configurez plusieurs offres de stockage payantes avec des tarifs mensuels ou annuels en USD. Consultez les abonnés actifs et leurs npubs dans Blossom Admin. Ajustez les quotas de stockage protégé et total par utilisateur dans les actions StartOS.',
+      'Renouvelez la protection des pièces jointes jusqu’à 90 jours avant son expiration.',
   },
   migrations: {
     up: async () => {},
