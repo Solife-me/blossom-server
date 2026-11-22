@@ -96,8 +96,9 @@ Deno.test({
       const preflight = await upload(auth, "first", "protected", "HEAD");
       assertEquals(preflight.status, 200);
       assertEquals(preflight.headers.get("X-Blossom-Retention"), "protected");
-      const { total: preflightUsage } = await (await api(auth, "GET", "")).json();
+      const { total: preflightUsage, renewalWindowSeconds } = await (await api(auth, "GET", "")).json();
       assertEquals(preflightUsage.usedBytes, 0);
+      assertEquals(renewalWindowSeconds, 90 * 86_400);
 
       const protectedUpload = await upload(auth, "first", "protected");
       assertEquals(protectedUpload.status, 201);

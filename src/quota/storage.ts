@@ -91,6 +91,7 @@ export async function storageUsage(db: Client, config: Config, pubkey: string, n
     permanentExtraBytes: current.permanentExtra,
     paidStorage: current.paid,
     protectionSeconds: YEAR,
+    renewalWindowSeconds: RENEWAL_WINDOW,
   };
 }
 

@@ -6,7 +6,7 @@
 
 ### Patch Changes
 
-- Open blob protection renewal 90 days before expiration.
+- Open blob protection renewal 90 days before expiration and advertise the window in the storage API.
 
 ## 6.5.0:5 - 2026-11-20
 
