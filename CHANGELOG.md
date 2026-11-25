@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Minor Changes
+
+- Add opt-in per-account storage limits, renewable blob protection, and a private Nostr-authenticated storage inventory.
+- Add an administrator-managed server storage ceiling, monthly and yearly USD-priced Lightning offers through LNbits, and complimentary storage grants for
+  individual Nostr pubkeys.
+- Configure multiple named paid storage plans and view active subscribers’ Nostr public keys in Blossom Admin.
+- Buy multiple months or years of paid storage in one Lightning checkout, carry unused plan time into renewals, and view expiration in the storage API and
+  Blossom Admin.
+
+### Patch Changes
+
+- Open blob protection renewal 90 days before expiration and advertise the window in the storage API.
+- Protect paid-plan blobs through the later of one year or the paid plan's expiration, rather than capping protection at the plan expiration.
+
 ## 6.4.2 - 2026-11-06
 
 ### Minor Changes

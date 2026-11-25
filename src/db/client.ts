@@ -47,10 +47,16 @@ export async function initDb(config: DbConfig): Promise<Client> {
     const sql = await Deno.readTextFile(
       new URL(join("./migrations/", name), import.meta.url),
     );
+    // A marked migration can contain SQL triggers with semicolons inside a statement.
+    const separator = sql.startsWith("-- statement-break\n") ? /^-- statement-break$/m : ";";
     const statements = sql
-      .split(";")
+      .split(separator)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
+    if (typeof separator !== "string") {
+      await client.batch(statements, "write");
+      continue;
+    }
     for (const stmt of statements) {
       try {
         await client.execute(stmt);

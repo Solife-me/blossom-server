@@ -549,6 +549,20 @@ export const DatabaseSchema = z.object({
 
 export type DatabaseConfig = z.infer<typeof DatabaseSchema>;
 
+const StoragePlansSchema = z.object({
+  enabled: z.boolean().default(false),
+  serverLimitBytes: z.number().int().positive().optional(),
+  freeProtectedBytes: z.number().int().nonnegative().default(100_000_000),
+  freeTotalBytes: z.number().int().positive().default(500_000_000),
+  lnbits: z.object({
+    url: z.url({ protocol: /^https?$/ }),
+    invoiceKey: z.string().regex(/^[a-fA-F0-9]{32}$/),
+  }).optional(),
+}).refine((value) => value.freeProtectedBytes <= value.freeTotalBytes, {
+  path: ["freeProtectedBytes"],
+  message: "Protected storage must fit inside the total storage limit",
+});
+
 export const ConfigSchema = z
   .object({
     publicDomain: z
@@ -580,6 +594,7 @@ export const ConfigSchema = z
     storage: StorageSchema.optional()
       .transform((v) => v ?? StorageSchema.parse({}))
       .describe("Blob storage configuration."),
+    storagePlans: StoragePlansSchema.optional().transform((value) => value ?? StoragePlansSchema.parse({})),
     upload: UploadSchema.optional()
       .transform((v) => v ?? UploadSchema.parse({}))
       .describe("Upload endpoint settings (BUD-02 / BUD-06)."),
@@ -609,6 +624,17 @@ export const ConfigSchema = z
     report: ReportSchema.optional()
       .transform((v) => v ?? ReportSchema.parse({}))
       .describe("Blob report endpoint settings (BUD-09)."),
+  })
+  .superRefine((config, ctx) => {
+    if (!config.storagePlans.enabled) return;
+    for (const route of ["upload", "mirror", "media"] as const) {
+      if (config[route].enabled && !config[route].requireAuth) {
+        ctx.addIssue({ code: "custom", path: [route, "requireAuth"], message: "Storage plans require authenticated writes" });
+      }
+    }
+    if (!config.delete.requireAuth) {
+      ctx.addIssue({ code: "custom", path: ["delete", "requireAuth"], message: "Storage plans require authenticated deletes" });
+    }
   })
   .transform((raw) => {
     // Merge deprecated databasePath into the database section.

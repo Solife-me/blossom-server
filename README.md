@@ -342,6 +342,11 @@ Successful upload, mirror, and media responses return a `BlobDescriptor`:
 
 All error responses use `Content-Type: text/plain`. The reason is included in both the response body and an `X-Reason` header.
 
+## Storage plans
+
+Enable per-account quotas, renewable protection, and a private storage inventory with optional LNbits checkout. See the
+[operator and client guide](docs/storage-plans.md).
+
 ## Admin Dashboard
 
 Enable the server-rendered admin dashboard (Hono JSX, no separate SPA) to manage blobs, users, rules, and reports:

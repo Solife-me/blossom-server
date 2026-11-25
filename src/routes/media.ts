@@ -1,3 +1,4 @@
+import { checkPhysicalCapacity, saveBlob, StoragePolicyError, withBlobMutation } from "../quota/storage.ts";
 import { Hono } from "@hono/hono";
 import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
@@ -5,17 +6,7 @@ import { crypto as stdCrypto } from "@std/crypto";
 import { encodeHex } from "@std/encoding/hex";
 import { extension as extFromMime, typeByExtension } from "@std/media-types";
 import { ulid } from "@std/ulid";
-import {
-  getBlob,
-  getMediaDerivative,
-  getMediaThumbnail,
-  hasBlob,
-  insertBlob,
-  insertBlobRecord,
-  insertMediaDerivative,
-  insertMediaThumbnail,
-  isOwner,
-} from "../db/blobs.ts";
+import { getBlob, getMediaDerivative, getMediaThumbnail, hasBlob, insertBlobRecord, insertMediaDerivative, insertMediaThumbnail } from "../db/blobs.ts";
 import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { debug } from "../middleware/debug.ts";
@@ -141,25 +132,38 @@ async function storePreparedThumbnail(
   opts: {
     db: Client;
     storage: IBlobStorage;
+    config: Config;
     thumbnail: PreparedThumbnail;
     parentSha256: string;
     now: number;
     baseUrl: string;
   },
 ): Promise<Nip94Tag> {
-  await opts.storage.commitFile(
-    opts.thumbnail.path,
-    opts.thumbnail.sha256,
-    opts.thumbnail.ext,
-  );
-  await insertBlobRecord(opts.db, {
-    sha256: opts.thumbnail.sha256,
-    size: opts.thumbnail.size,
-    type: opts.thumbnail.type,
-    uploaded: opts.now,
-    nip94: optionalNip94Tags({ dim: opts.thumbnail.dim }),
+  await withBlobMutation(opts.db, async () => {
+    if (!(await getBlob(opts.db, opts.parentSha256))) throw new Error("Media parent was removed");
+    await checkPhysicalCapacity(opts.db, opts.config, opts.thumbnail.sha256, opts.thumbnail.size);
+    const existing = await getBlob(opts.db, opts.thumbnail.sha256);
+    if (!existing) {
+      await opts.storage.commitFile(opts.thumbnail.path, opts.thumbnail.sha256, opts.thumbnail.ext);
+    } else {
+      await Deno.remove(opts.thumbnail.path).catch(() => {});
+    }
+    try {
+      await insertBlobRecord(opts.db, {
+        sha256: opts.thumbnail.sha256,
+        size: opts.thumbnail.size,
+        type: opts.thumbnail.type,
+        uploaded: opts.now,
+        nip94: optionalNip94Tags({ dim: opts.thumbnail.dim }),
+      });
+    } catch (err) {
+      if (!existing) {
+        await opts.storage.remove(opts.thumbnail.sha256, opts.thumbnail.ext).catch((error) => console.warn("Failed to remove unindexed thumbnail:", error));
+      }
+      throw err;
+    }
+    await insertMediaThumbnail(opts.db, opts.parentSha256, opts.thumbnail.sha256);
   });
-  await insertMediaThumbnail(opts.db, opts.parentSha256, opts.thumbnail.sha256);
 
   return [
     "thumb",
@@ -192,6 +196,7 @@ async function createAndStoreThumbnail(
     const tag = await storePreparedThumbnail({
       db: opts.db,
       storage: opts.storage,
+      config: opts.config,
       thumbnail,
       parentSha256: opts.parentSha256,
       now: opts.now,
@@ -504,11 +509,7 @@ export function buildMediaRouter(
         if (existing) {
           await Deno.remove(tmpPath).catch(() => {});
           tmpPath = null;
-          if (
-            auth && !(await isOwner(db, existingOptimizedHash, auth.pubkey))
-          ) {
-            await insertBlob(db, existing, auth.pubkey);
-          }
+          await saveBlob(db, storage, config, existing, auth?.pubkey);
           const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
           const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
           const type = existing.type ?? "application/octet-stream";
@@ -587,7 +588,6 @@ export function buildMediaRouter(
       }
 
       const optimizedMime = detectOptimizedMime(optPath);
-      const optimizedExt = mimeToExt(optimizedMime);
 
       if (await hasBlob(db, optimizedHash)) {
         debug(
@@ -596,11 +596,8 @@ export function buildMediaRouter(
         );
         const existing = await getBlob(db, optimizedHash);
         if (existing) {
-          // Record the original→optimized mapping even on dedup
+          await saveBlob(db, storage, config, existing, auth?.pubkey);
           await insertMediaDerivative(db, originalHash, optimizedHash);
-          if (auth && !(await isOwner(db, optimizedHash, auth.pubkey))) {
-            await insertBlob(db, existing, auth.pubkey);
-          }
           const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
           let thumbnailTag = await getThumbnailTag(
             db,
@@ -666,26 +663,29 @@ export function buildMediaRouter(
         debug(debugPrefix, `thumbnail skipped — ${msg}`);
       }
 
-      try {
-        await storage.commitFile(optPath, optimizedHash, optimizedExt);
-      } catch (err) {
-        await Deno.remove(optPath).catch(() => {});
-        if (preparedThumbnail) {
-          await Deno.remove(preparedThumbnail.path).catch(() => {});
-        }
-        throw err;
-      }
-      optimizedTmpPath = null;
-
       const now = Math.floor(Date.now() / 1000);
-      const blobRecord = {
-        sha256: optimizedHash,
-        size: optimizedSize,
-        type: optimizedType,
-        uploaded: now,
-        nip94: optionalNip94Tags({ dim, originalSha256: originalHash }),
-      };
-      await insertBlob(db, blobRecord, auth?.pubkey ?? "anonymous");
+      const saved = await saveBlob(
+        db,
+        storage,
+        config,
+        {
+          sha256: optimizedHash,
+          size: optimizedSize,
+          type: optimizedType,
+          uploaded: now,
+          nip94: optionalNip94Tags({ dim, originalSha256: originalHash }),
+        },
+        auth?.pubkey,
+        {
+          commit: (ext) => storage.commitFile(optPath, optimizedHash, ext),
+          discard: () => Deno.remove(optPath).catch(() => {}),
+        },
+      ).catch(async (err) => {
+        if (preparedThumbnail) await Deno.remove(preparedThumbnail.path).catch(() => {});
+        throw err;
+      });
+      optimizedTmpPath = null;
+      const blobRecord = saved.blob;
       await insertMediaDerivative(db, originalHash, optimizedHash);
 
       const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
@@ -696,6 +696,7 @@ export function buildMediaRouter(
           thumbnailTag = await storePreparedThumbnail({
             db,
             storage,
+            config,
             thumbnail: thumbnailToStore,
             parentSha256: optimizedHash,
             now,
@@ -722,7 +723,7 @@ export function buildMediaRouter(
           sha256: optimizedHash,
           size: optimizedSize,
           type,
-          uploaded: now,
+          uploaded: blobRecord.uploaded,
           nip94: nip94Tags({
             url,
             sha256: optimizedHash,
@@ -740,6 +741,7 @@ export function buildMediaRouter(
       // Global catch: clean up any remaining temp files
       if (tmpPath) await Deno.remove(tmpPath).catch(() => {});
       if (optimizedTmpPath) await Deno.remove(optimizedTmpPath).catch(() => {});
+      if (err instanceof StoragePolicyError) throw err;
       const msg = err instanceof Error ? err.message : "Internal server error";
       return errorResponse(ctx, 500, msg);
     }

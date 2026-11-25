@@ -21,7 +21,7 @@ async function adminAction(url, method, msg) {
 
 interface LayoutProps {
   title: string;
-  section: "blobs" | "users" | "rules" | "reports";
+  section: "blobs" | "users" | "rules" | "reports" | "storage";
   children?: Child;
 }
 
@@ -29,6 +29,7 @@ const NAV_ITEMS = [
   { id: "blobs", label: "Blobs", href: "/admin/blobs" },
   { id: "users", label: "Users", href: "/admin/users" },
   { id: "rules", label: "Rules", href: "/admin/rules" },
+  { id: "storage", label: "Storage plans", href: "/admin/storage" },
   { id: "reports", label: "Reports", href: "/admin/reports" },
 ] as const;
 

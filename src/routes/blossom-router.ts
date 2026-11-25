@@ -24,6 +24,7 @@ import { buildMirrorRouter } from "./mirror.ts";
 import { buildMediaRouter } from "./media.ts";
 import { buildDeleteRouter } from "./delete.ts";
 import { buildListRouter } from "./list.ts";
+import { StoragePolicyError } from "../quota/storage.ts";
 import { buildReportRouter } from "./report.ts";
 
 export function buildBlossomRouter(
@@ -37,6 +38,14 @@ export function buildBlossomRouter(
   // returned as text/plain with an X-Reason header. This only fires for routes
   // registered on this sub-app — admin and landing retain their own formats.
   app.onError((err, c) => {
+    if (err instanceof StoragePolicyError) {
+      return c.body(err.message, err.code === "server_capacity" || err.code === "upload_retry" ? 503 : 429, {
+        "X-Reason": err.message,
+        "X-Blossom-Storage-Error": err.code,
+        "Cache-Control": "private, no-store",
+        "Content-Type": "text/plain",
+      });
+    }
     if (err instanceof HTTPException) {
       const reason = err.message || "An error occurred";
       return c.body(reason, err.status, {

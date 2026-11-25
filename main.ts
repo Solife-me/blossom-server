@@ -20,6 +20,7 @@ import { LocalStorage } from "./src/storage/local.ts";
 import { S3Storage } from "./src/storage/s3.ts";
 import { initPool } from "./src/workers/pool.ts";
 import { buildApp } from "./src/server.ts";
+import { reconcileOrders } from "./src/quota/billing.ts";
 import { createPruneState, pruneStorage } from "./src/prune/prune.ts";
 
 const configPath = Deno.args[0] ?? "config.yml";
@@ -142,6 +143,21 @@ if (pruneEnabled) {
   pruneTimeout = setTimeout(runPrune, config.prune.initialDelayMs);
 }
 
+let reconciliationTimeout: ReturnType<typeof setTimeout> | undefined;
+const lnbits = config.storagePlans.enabled ? config.storagePlans.lnbits : undefined;
+if (lnbits) {
+  let cursor: Awaited<ReturnType<typeof reconcileOrders>>;
+  const runReconciliation = async () => {
+    try {
+      cursor = await reconcileOrders(db, lnbits, cursor);
+    } catch (err) {
+      console.warn("[storage] Payment reconciliation failed:", err);
+    }
+    reconciliationTimeout = setTimeout(runReconciliation, 60_000);
+  };
+  reconciliationTimeout = setTimeout(runReconciliation, 1_000);
+}
+
 const server = Deno.serve(
   {
     hostname: config.host,
@@ -193,6 +209,7 @@ const server = Deno.serve(
 const shutdown = () => {
   console.log("\nShutting down...");
   if (pruneTimeout !== undefined) clearTimeout(pruneTimeout);
+  if (reconciliationTimeout !== undefined) clearTimeout(reconciliationTimeout);
   pool.shutdown();
   server.shutdown();
   db.close();
