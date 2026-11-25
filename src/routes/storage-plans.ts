@@ -13,8 +13,10 @@ import { byteCapGuard } from "../utils/streams.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import {
   BillingUnavailableError,
+  CheckoutUpgradeRequiredError,
   createOrder,
   getOrder,
+  InvalidCheckoutError,
   listOffers,
   listOrders,
   OFFER_INTERVALS,
@@ -22,7 +24,7 @@ import {
   PLAN_ID_RE,
   refreshOrder,
 } from "../quota/billing.ts";
-import { HASH_RE, listStorageBlobs, nowSeconds, renewProtection, serverStorageLimit, StoragePolicyError, storageUsage, storedBytes } from "../quota/storage.ts";
+import { HASH_RE, listStorageBlobs, nowSeconds, renewProtection, serverStorageLimit, StoragePolicyError, storageUsage } from "../quota/storage.ts";
 
 const AUTH_MAX_AGE = 60;
 const MAX_BODY_BYTES = 4096;
@@ -60,6 +62,7 @@ const orderSchema = z.object({
   interval: z.enum(OFFER_INTERVALS),
   priceUsdCents: z.number().int().positive(),
   bytes: z.number().int().positive(),
+  quantity: z.number().int().positive().optional(),
 });
 const cursorSchema = z.tuple([z.number().int().nonnegative(), z.string().regex(HASH_RE)]);
 
@@ -71,7 +74,9 @@ export function buildStoragePlansRouter(db: Client, config: Config) {
   app.onError((err, ctx) => {
     if (err instanceof StoragePolicyError) return ctx.json({ code: err.code, message: err.message }, err.code === "server_capacity" ? 503 : 429);
     if (err instanceof BillingUnavailableError) return ctx.json({ code: "billing_unavailable", message: err.message }, 503);
-    if (err instanceof OrderConflictError) return ctx.json({ code: "checkout_conflict", message: err.message }, 409);
+    if (err instanceof OrderConflictError) return ctx.json({ code: "checkout_conflict", message: err.message, openOrderId: err.openOrderId }, 409);
+    if (err instanceof CheckoutUpgradeRequiredError) return ctx.json({ code: "checkout_upgrade_required", message: err.message }, 409);
+    if (err instanceof InvalidCheckoutError) return ctx.json({ code: "invalid_checkout", message: err.message }, 400);
     console.error("Storage API error:", err);
     return ctx.json({ code: "internal_error" }, 500);
   });
@@ -100,6 +105,7 @@ export function buildStoragePlansRouter(db: Client, config: Config) {
     const usage = await storageUsage(db, config, ctx.var.account);
     return ctx.json({
       ...usage,
+      checkoutVersion: 2,
       offers: config.storagePlans.lnbits ? await listOffers(db) : [],
       standardRules: config.storage.rules.map(({ type, expiration }) => ({ type, expiration })),
     });
@@ -155,11 +161,7 @@ export function buildStoragePlansRouter(db: Client, config: Config) {
     const input = orderSchema.safeParse(json);
     if (!input.success) return ctx.json({ code: "invalid_checkout" }, 400);
     const { requestId, ...offer } = input.data;
-    const limit = serverStorageLimit(config);
-    if (!(await getOrder(db, ctx.var.account, requestId)) && limit !== undefined && await storedBytes(db) >= limit) {
-      throw new StoragePolicyError("server_capacity");
-    }
-    return ctx.json(await createOrder(db, config.storagePlans.lnbits, ctx.var.account, requestId, offer));
+    return ctx.json(await createOrder(db, config.storagePlans.lnbits, ctx.var.account, requestId, offer, serverStorageLimit(config)));
   });
 
   app.get("/orders/:id", async (ctx) => {

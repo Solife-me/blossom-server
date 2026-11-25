@@ -56,9 +56,10 @@ interface Allowance {
   protectedUsed: number;
   permanentExtra: number;
   paid: { bytes: number; paidThrough: number }[];
+  paidPlans: { planId: string; planName: string; bytes: number; paidThrough: number; legacyOrderId: string | null }[];
 }
 
-async function allowance(db: Client, pubkey: string, now: number): Promise<Allowance> {
+async function allowance(db: Client, pubkey: string, now: number, includePlanHistory = false): Promise<Allowance> {
   const [usage, grants, orders] = await db.batch([
     {
       sql: `SELECT COALESCE(SUM(b.size), 0) AS total_used,
@@ -67,13 +68,33 @@ async function allowance(db: Client, pubkey: string, now: number): Promise<Allow
       args: [now, pubkey],
     },
     { sql: "SELECT bytes FROM quota_grants WHERE pubkey = ?", args: [pubkey] },
-    { sql: "SELECT bytes, paid_through FROM quota_orders WHERE pubkey = ? AND paid_through > ? ORDER BY paid_through DESC", args: [pubkey, now] },
+    {
+      sql: includePlanHistory
+        ? `WITH ranked AS (
+          SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY plan_id, bytes ORDER BY legacy_order_id IS NOT NULL, paid_through DESC, legacy_order_id
+          ) AS plan_rank
+          FROM quota_paid_capacity WHERE pubkey = ?
+        ) SELECT * FROM ranked WHERE plan_rank = 1 OR paid_through > ? ORDER BY paid_through DESC`
+        : "SELECT bytes, paid_through FROM quota_paid_capacity WHERE pubkey = ? AND paid_through > ? ORDER BY paid_through DESC",
+      args: [pubkey, now],
+    },
   ], "read");
   return {
     totalUsed: Number(usage.rows[0].total_used),
     protectedUsed: Number(usage.rows[0].protected_used),
     permanentExtra: Number(grants.rows[0]?.bytes ?? 0),
-    paid: orders.rows.map((row) => ({ bytes: Number(row.bytes), paidThrough: Number(row.paid_through) })),
+    paid: orders.rows.filter((row) => Number(row.paid_through) > now)
+      .map((row) => ({ bytes: Number(row.bytes), paidThrough: Number(row.paid_through) })),
+    paidPlans: includePlanHistory
+      ? orders.rows.map((row) => ({
+        planId: String(row.plan_id),
+        planName: String(row.plan_name),
+        bytes: Number(row.bytes),
+        paidThrough: Number(row.paid_through),
+        legacyOrderId: Number(row.plan_rank) === 1 ? null : String(row.legacy_order_id),
+      }))
+      : [],
   };
 }
 
@@ -83,13 +104,15 @@ export async function storedBytes(db: Client): Promise<number> {
 }
 
 export async function storageUsage(db: Client, config: Config, pubkey: string, now = nowSeconds()) {
-  const current = await allowance(db, pubkey, now);
+  const current = await allowance(db, pubkey, now, true);
   const extra = current.paid.reduce((sum, grant) => sum + grant.bytes, current.permanentExtra);
   return {
     protected: { usedBytes: current.protectedUsed, limitBytes: config.storagePlans.freeProtectedBytes + extra },
     total: { usedBytes: current.totalUsed, limitBytes: config.storagePlans.freeTotalBytes + extra },
     permanentExtraBytes: current.permanentExtra,
     paidStorage: current.paid,
+    paidPlans: current.paidPlans,
+    serverTime: now,
     protectionSeconds: YEAR,
     renewalWindowSeconds: RENEWAL_WINDOW,
   };
@@ -101,7 +124,7 @@ function protectionDate(config: Config, current: Allowance, requiredBytes: numbe
 
   for (const grant of current.paid) {
     available += grant.bytes;
-    if (requiredBytes <= available) return Math.min(now + YEAR, grant.paidThrough);
+    if (requiredBytes <= available) return Math.max(now + YEAR, grant.paidThrough);
   }
 }
 

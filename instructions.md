@@ -29,7 +29,8 @@ protected within 500 MB total per Nostr pubkey. Set both amounts in **Storage**.
 
 For paid plans, create a dedicated wallet in the LNbits service on this StartOS server and enter its invoice key in the configuration action. In Blossom Admin,
 open **Storage plans** and add a named tier for each amount you want to sell, with a monthly price, a yearly price, or both. LNbits converts the USD price to
-sats at checkout. Use **Active paid subscribers** to find subscriber npubs and expiry dates, and **Complimentary grants** to give additional storage by npub.
+sats at checkout. Users can buy multiple months or years in one payment. Renewing a plan adds the purchased time to any time remaining on the same plan. Use
+**Active paid subscribers** to find subscriber npubs and expiry dates, and **Complimentary grants** to give additional storage by npub.
 
 # Storage and Backups
 

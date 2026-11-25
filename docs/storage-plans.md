@@ -11,12 +11,18 @@ overhead, the database, and backups. Lowering the cap stops new physical writes 
 protection dates and normal deletion policy. Run one Blossom process per backing storage and database to serialize storage mutations.
 
 Enable the Basic Auth dashboard and open **Storage plans**. Add a named plan for each amount you want to sell. For example, enter 500 MB, 1,000 MB, and 10,000
-MB for the 500 MB, 1 GB, and 10 GB plans. Set a monthly price, a yearly price, or both, in USD. Each purchase adds the plan's storage to both per-account limits
-for 30 days (monthly) or 365 days (yearly) from confirmed settlement. Active purchases add together. Renewal requires another payment.
+MB for the 500 MB, 1 GB, and 10 GB plans. Set a monthly price, a yearly price, or both, in USD. Each plan adds its storage to both per-account limits while it
+is active. A payment adds up to 12 months (30 days each) or 5 years (365 days each) to the same plan. Unused time carries forward, so buying one month with 15
+days left gives the account 45 days of that same capacity. For an expired or new plan, the purchased time begins when Blossom confirms settlement.
 
-**Active paid subscribers** shows one row per Nostr account with an active purchase, its `npub`, total active paid storage, and next paid expiry in UTC. To give
-additional storage without payment, add a **Complimentary grant**. It stays active until an administrator removes it. When a grant or purchase ends, the
-allowance changes immediately and existing protection dates are honored. Standard storage continues to use `storage.rules`.
+Different plans can be active together and their capacity adds up. Plan capacity is identified by the plan ID and purchased byte amount. An administrator can
+change prices without affecting paid time. Editing the byte amount makes future purchases of that amount a separate capacity. Previously issued invoices retain
+their original terms. At the first prepaid purchase for a matching plan and capacity, the latest settled legacy grant supplies the starting date. Other legacy
+grants stay active until their original expiration. A server at its physical capacity can still accept top-ups to an active plan.
+
+**Active paid subscribers** shows one row per Nostr account with an active purchase, its `npub`, total active paid storage, and time to its next paid expiry
+along with that timestamp in UTC. To give additional storage without payment, add a **Complimentary grant**. It stays active until an administrator removes it.
+When a grant or purchase ends, the allowance changes immediately and existing protection dates are honored. Standard storage continues to use `storage.rules`.
 
 Configure `storagePlans.lnbits.url` and `invoiceKey` for a dedicated LNbits wallet. LNbits converts USD to sats when it creates a 15-minute invoice. It needs a
 Lightning funding source and USD exchange-rate support. Checkout activates on server-confirmed settlement. The server periodically reconciles recent orders and
@@ -35,31 +41,41 @@ the ciphertext SHA-256, `expiration`, and a `server` tag scoped to the server ho
   protection date. Submit the PUT even if the hash already exists so the authenticated owner and protection can be registered.
 - On a policy rejection, use `X-Blossom-Storage-Error`. `protected_quota_exceeded` and `quota_exceeded` are HTTP 429. `server_capacity` and `upload_retry` are
   HTTP 503. Use `X-Reason` only as human-readable context.
-- The free and complimentary protected allowance grants up to 365 days. If protection needs capacity from a paid plan, the promised date is limited by that
-  capacity's paid-through date. An active protected blob retains the date already promised. After it expires, standard inactivity rules govern cleanup.
+- The free and complimentary protected allowance grants up to 365 days. If protection needs capacity from a paid plan, the promised date is the later of 365
+  days and that capacity's paid-through date. An active protected blob retains the date already promised. After it expires, standard inactivity rules govern
+  cleanup.
 
 For `/api/storage/v1` use a fresh NIP-98 kind 27235 HTTP-auth event in `Authorization: Nostr <base64>`. Sign the exact public absolute URL including the query
 string in the `u` tag and the HTTP method in the `method` tag. When sending a body, sign the SHA-256 of the exact body bytes in the `payload` tag. The server
 scopes all results to the signing pubkey. Dates in this interface are Unix seconds.
 
-| Endpoint                                       | Result                                                                                                                                                                                                                                                                                                                                                                    |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/storage/v1`                          | `protected` and `total` each carry `usedBytes` and `limitBytes`. Also returns `permanentExtraBytes`, `paidStorage: [{bytes, paidThrough}]`, `protectionSeconds`, `renewalWindowSeconds`, `offers: [{planId, planName, interval, priceUsdCents, bytes, durationSeconds}]`, and `standardRules: [{type, expiration}]`.                                                      |
-| `GET /api/storage/v1/blobs?limit=50&cursor=…`  | `{blobs, nextCursor}`. Each blob has `url`, `sha256`, `size`, `type`, `uploaded`, `lastAccessed`, `standardInactivitySeconds` (nullable), `tier`, and `protectedUntil` (nullable). Omit cursor on page one. Pass the opaque cursor unchanged on subsequent pages. The limit can be 1–100.                                                                                 |
-| `PUT /api/storage/v1/blobs/:sha256/protection` | Bodyless request to protect an existing standard blob or renew it within 90 days of expiry. Returns `{tier, protectedUntil}` with the current or new date. The server returns 404 for missing or unowned blobs and 429 when protection will exceed the allowance.                                                                                                         |
-| `POST /api/storage/v1/orders`                  | JSON body `{requestId, planId, interval, priceUsdCents, bytes}`. Generate a UUID and reuse it with the same offer snapshot on retry. Offers use `month` or `year`. The server returns the order with `id`, `planId`, `planName`, `interval`, `priceUsdCents`, `bytes`, `amountSats`, `paymentHash`, `invoice` (BOLT11), `invoiceExpiresAt`, and `paidThrough` (nullable). |
-| `GET /api/storage/v1/orders/:id`               | The current order, with settlement checked as needed. A non-null `paidThrough` means the purchase was applied.                                                                                                                                                                                                                                                            |
-| `GET /api/storage/v1/orders`                   | `{orders}` containing up to 100 recent orders so a client can resume checkout.                                                                                                                                                                                                                                                                                            |
+| Endpoint                                       | Result                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/storage/v1`                          | Returns `checkoutVersion: 2`, `serverTime`, `paidPlans: [{planId, planName, bytes, paidThrough, legacyOrderId}]`, and `offers: [{planId, planName, interval, priceUsdCents, bytes, durationSeconds, maxQuantity}]`. `protected` and `total` each carry `usedBytes` and `limitBytes`. Also returns `permanentExtraBytes`, `paidStorage: [{bytes, paidThrough}]` (active capacity), `protectionSeconds`, `renewalWindowSeconds`, and `standardRules: [{type, expiration}]`. |
+| `GET /api/storage/v1/blobs?limit=50&cursor=…`  | `{blobs, nextCursor}`. Each blob has `url`, `sha256`, `size`, `type`, `uploaded`, `lastAccessed`, `standardInactivitySeconds` (nullable), `tier`, and `protectedUntil` (nullable). Omit cursor on page one. Pass the opaque cursor unchanged on subsequent pages. The limit can be 1–100.                                                                                                                                                                                 |
+| `PUT /api/storage/v1/blobs/:sha256/protection` | Bodyless request to protect an existing standard blob or renew it within 90 days of expiry. Returns `{tier, protectedUntil}` with the current or new date. The server returns 404 for missing or unowned blobs and 429 when protection will exceed the allowance.                                                                                                                                                                                                         |
+| `POST /api/storage/v1/orders`                  | JSON body `{requestId, planId, interval, priceUsdCents, bytes, quantity}`. Generate a UUID and reuse it with the same offer and quantity on retry. Returns the order with `id`, `planId`, `planName`, `interval`, `priceUsdCents` (unit price), `bytes`, `quantity`, `totalPriceUsdCents`, `durationSeconds` (total purchased time), `amountSats`, `paymentHash`, `invoice` (BOLT11), `invoiceExpiresAt`, and `paidThrough` (nullable).                                   |
+| `GET /api/storage/v1/orders/:id`               | The current order, with settlement checked as needed. A non-null `paidThrough` is the date granted when this order was applied. Fetch the storage summary for the plan's current expiry.                                                                                                                                                                                                                                                                                  |
+| `GET /api/storage/v1/orders`                   | `{orders}` containing up to 100 recent orders so a client can resume checkout.                                                                                                                                                                                                                                                                                                                                                                                            |
 
 For protected attachments, `protectedUntil` tells you when protection ends. Show the renewal action when the current Unix time in seconds reaches
 `protectedUntil - renewalWindowSeconds`.
 
-Group offers by `planId` and display `planName` in Taskify. Send the selected offer's `planId` and exact interval, USD cents, and bytes on checkout. Legacy
-clients can omit `planId` if those terms match a single available plan. The checkout API can return `409 checkout_conflict` when an offer changed or an invoice
-for the same plan and billing period is still open. Refresh the offers and show any open order before asking the user to create another. A
-`503 billing_unavailable` is retryable. Keep existing checkout state and retry status with a fresh signature after wallet payment or on app return. Refresh
-usage after settlement. Use standard `DELETE /:sha256` with BUD-11 delete authorization to remove the user's ownership and release the corresponding usage.
-Other owners' references remain valid.
+Use `paidPlans` for the current and expired plan cards, keyed by `planId` and `bytes`. A row with a non-null `legacyOrderId` is independently expiring legacy
+capacity. Show it separately and exclude it from renewal estimates. The primary row for a plan has `legacyOrderId: null`. Match it to offers by both `planId`
+and `bytes`. Estimate a top-up expiry as `max(serverTime, currentPaidThrough) + quantity * offer.durationSeconds` using the primary row's date, or server time
+for a new plan. The date is confirmed at settlement and may change if another invoice settles first or the plan expires while checkout is open. Paid-plan
+checkout changes the allowance. Attachment protection uses its own `protectedUntil` timestamp and renewal action.
+
+Group offers by `planId` and display `planName` in Taskify. Send the offer's exact interval (`month` or `year`), unit price in USD cents, and bytes. Quantity
+must be a positive integer up to the offer's `maxQuantity`. A new checkout without quantity gets `409 checkout_upgrade_required`; existing request IDs and
+already issued invoices can still be recovered with their original terms. A `409 checkout_conflict` with `openOrderId` identifies an existing invoice for the
+same plan ID and interval, even if a different quantity was requested. Resume that invoice with its original terms. For other checkout conflicts refresh the
+available offers before retrying. A `503 billing_unavailable` is retryable. Keep existing checkout state and retry status with a fresh signature after wallet
+payment or on app return. Refresh usage after settlement.
+
+Use standard `DELETE /:sha256` with BUD-11 delete authorization to remove the user's ownership and release the corresponding usage. Other owners' references
+remain valid.
 
 Blossom lists stored bytes and retention, while Taskify can join the inventory to locally decrypted attachment references using server and ciphertext SHA-256.
 Filenames, previews, plaintext and encryption keys stay in Taskify. The inventory includes other clients' blobs uploaded under the same key. If there is no

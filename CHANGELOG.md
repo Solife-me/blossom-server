@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 6.5.0:7 - 2026-11-25
+
+### Minor Changes
+
+- Buy multiple months or years of paid storage in one Lightning checkout, carry unused plan time into renewals, and view expiration in the storage API and
+  Blossom Admin.
+
+### Patch Changes
+
+- Protect blobs using paid capacity through the later of one year from protection or the plan's paid-through date.
+
 ## 6.5.0:6 - 2026-11-22
 
 ### Patch Changes

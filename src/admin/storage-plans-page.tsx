@@ -2,7 +2,7 @@
 import type { FC } from "@hono/hono/jsx";
 import { npubEncode } from "nostr-tools/nip19";
 import type { StorageTier } from "../quota/billing.ts";
-import { GB, MB } from "../quota/storage.ts";
+import { GB, MB, nowSeconds } from "../quota/storage.ts";
 import { AdminLayout, PageHeader, Pagination, Table, Tbody, Td, Th, Thead } from "./layout.tsx";
 
 interface Props {
@@ -57,7 +57,12 @@ function formatStorage(bytes: number): string {
   return bytes >= GB ? `${(bytes / GB).toLocaleString("en-US")} GB` : `${(bytes / MB).toLocaleString("en-US")} MB`;
 }
 
-const dateFormat = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" });
+const dateFormat = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+
+function timeRemaining(expiry: number): string {
+  const days = Math.floor((expiry - nowSeconds()) / 86_400);
+  return days < 1 ? "Less than a day" : `${days} ${days === 1 ? "day" : "days"}`;
+}
 
 export const StoragePlansPage: FC<Props> = (
   { enabled, billingEnabled, physicalUsed, physicalLimit, tiers, subscribers, subscriberCount, subscriberPage, subscriberPageSize, grants, saved, error },
@@ -76,10 +81,13 @@ export const StoragePlansPage: FC<Props> = (
           <h2 class="mb-2 text-lg font-semibold">Lightning offers</h2>
           <p class="mb-4 text-sm text-gray-400">
             {billingEnabled
-              ? "LNbits converts the USD price to sats when checkout starts. Each purchase adds to both storage limits for the stated period."
+              ? "LNbits converts the USD price to sats at checkout. Purchases of the same plan and capacity extend its paid time."
               : "Configure an LNbits invoice wallet in server settings to accept payments."}
           </p>
-          <p class="mb-4 text-sm text-gray-400">Set a monthly price, a yearly price, or both. Leave a price blank to skip that billing period.</p>
+          <p class="mb-4 text-sm text-gray-400">
+            Set a monthly price, a yearly price, or both. Leave a price blank to skip that billing period. Changing the storage amount creates a separate
+            capacity for new purchases. Existing purchases keep their original storage amount.
+          </p>
           <div class="mb-8 grid gap-4 sm:grid-cols-2">
             {tiers.map((tier) => <TierForm key={tier.id} tier={tier} />)}
             <TierForm />
@@ -139,6 +147,7 @@ export const StoragePlansPage: FC<Props> = (
                 <tr>
                   <Th>Nostr public key</Th>
                   <Th>Paid storage</Th>
+                  <Th>Time to next expiry</Th>
                   <Th>Next plan expiry (UTC)</Th>
                 </tr>
               </Thead>
@@ -149,6 +158,7 @@ export const StoragePlansPage: FC<Props> = (
                       <a href={`/admin/users/${pubkey}`} class="break-all text-purple-300 hover:underline">{npubEncode(pubkey)}</a>
                     </Td>
                     <Td label="Paid storage">{formatStorage(bytes)}</Td>
+                    <Td label="Time to next expiry">{timeRemaining(nextExpiry)}</Td>
                     <Td label="Next plan expiry (UTC)">{dateFormat.format(new Date(nextExpiry * 1000))}</Td>
                   </tr>
                 ))}
