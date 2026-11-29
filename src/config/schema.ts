@@ -663,6 +663,13 @@ const StoragePlansSchema = z.object({
   serverLimitBytes: z.number().int().positive().optional(),
   freeProtectedBytes: z.number().int().nonnegative().default(100_000_000),
   freeTotalBytes: z.number().int().positive().default(500_000_000),
+  apple: z.object({
+    environment: z.enum(["Production", "Sandbox"]).default("Production"),
+    appAppleId: z.number().int().positive(),
+    planId: z.string().regex(/^(?:legacy-[1-9][0-9]{0,15}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/),
+    bytes: z.number().int().positive(),
+    salesEnabled: z.boolean().default(false),
+  }).optional(),
   lnbits: z.object({
     url: z.url({ protocol: /^https?$/ }),
     invoiceKey: z.string().regex(/^[a-fA-F0-9]{32}$/),
@@ -740,6 +747,9 @@ export const ConfigSchema = z
       ),
   })
   .superRefine((config, ctx) => {
+    if (config.storagePlans.apple && !config.storagePlans.enabled) {
+      ctx.addIssue({ code: "custom", path: ["storagePlans", "apple"], message: "Apple purchases require storage plans" });
+    }
     if (!config.storagePlans.enabled) return;
     for (const route of ["upload", "mirror", "media"] as const) {
       if (config[route].enabled && !config[route].requireAuth) {

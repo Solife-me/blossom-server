@@ -24,6 +24,11 @@ export const settingsDefaults = {
     'total-per-user-mb': 500,
     'enable-storage-plans': false,
     'lnbits-invoice-key': '',
+    'apple-app-id': 0,
+    'apple-plan-id': '',
+    'apple-plan-bytes': 0,
+    'apple-sales-enabled': false,
+    'apple-sandbox': false,
     rules: DEFAULT_STORAGE_RULES,
   },
   upload: {
@@ -115,6 +120,11 @@ export const settingsShape = z.looseObject({
         .boolean()
         .catch(settingsDefaults.storage['enable-storage-plans']),
       'lnbits-invoice-key': z.string().catch(''),
+      'apple-app-id': z.number().int().min(0).catch(0),
+      'apple-plan-id': z.string().catch(''),
+      'apple-plan-bytes': z.number().int().min(0).catch(0),
+      'apple-sales-enabled': z.boolean().catch(false),
+      'apple-sandbox': z.boolean().catch(false),
       rules: z.array(storageRuleShape).catch(settingsDefaults.storage.rules),
     })
     .catch(settingsDefaults.storage),

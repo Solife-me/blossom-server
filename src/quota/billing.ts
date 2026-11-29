@@ -1,6 +1,7 @@
 import type { Client, Row } from "@libsql/client";
 import { z } from "zod";
 import type { Config } from "../config/schema.ts";
+import { replayPrepaidPurchase } from "./purchase-history.ts";
 import { nowSeconds, StoragePolicyError, storedBytes, YEAR } from "./storage.ts";
 
 export const OFFER_INTERVALS = ["month", "year"] as const;
@@ -266,15 +267,7 @@ async function createInvoiceOrder(
     }
   }
 
-  if (serverLimit !== undefined && await storedBytes(db) >= serverLimit) {
-    // Renewing active time for this capacity does not grant more bytes.
-    const current = await db.execute({
-      sql: `SELECT paid_through FROM quota_paid_capacity WHERE pubkey = ? AND plan_id = ? AND bytes = ?
-        ORDER BY legacy_order_id IS NOT NULL, paid_through DESC LIMIT 1`,
-      args: [pubkey, offer.planId, offer.bytes],
-    });
-    if (Number(current.rows[0]?.paid_through ?? 0) <= nowSeconds()) throw new StoragePolicyError("server_capacity");
-  }
+  await checkCheckoutCapacity(db, pubkey, offer.planId, offer.bytes, serverLimit);
 
   const invoiceData = invoiceSchema.safeParse(
     await requestLNbits(config, "", {
@@ -328,6 +321,18 @@ async function createInvoiceOrder(
   return result;
 }
 
+export async function checkCheckoutCapacity(db: Client, pubkey: string, planId: string, bytes: number, serverLimit?: number) {
+  if (serverLimit !== undefined && await storedBytes(db) >= serverLimit) {
+    // Renewing active time for this capacity does not grant more bytes.
+    const current = await db.execute({
+      sql: `SELECT paid_through FROM quota_paid_capacity WHERE pubkey = ? AND plan_id = ? AND bytes = ?
+        ORDER BY legacy_order_id IS NOT NULL, paid_through DESC LIMIT 1`,
+      args: [pubkey, planId, bytes],
+    });
+    if (Number(current.rows[0]?.paid_through ?? 0) <= nowSeconds()) throw new StoragePolicyError("server_capacity");
+  }
+}
+
 export async function refreshOrder(db: Client, config: LNbitsConfig, order: StorageOrder): Promise<StorageOrder> {
   if (order.paidThrough) return order;
   const status = statusSchema.safeParse(await requestLNbits(config, `/${order.paymentHash}`));
@@ -338,27 +343,16 @@ export async function refreshOrder(db: Client, config: LNbitsConfig, order: Stor
     throw new BillingUnavailableError();
   }
   const confirmedAt = nowSeconds();
-  // Both statements run in one write transaction. A repeated check sees a settled
-  // order and leaves the entitlement and the order's original result intact.
-  const [, result] = await db.batch([
+  // The event, capacity and invoice settlement commit together.
+  const results = await db.batch([
     {
-      sql: `INSERT INTO quota_prepaid_storage (pubkey, plan_id, bytes, plan_name, paid_through, carried_order_id)
-        SELECT pending.pubkey, pending.plan_id, pending.bytes, pending.plan_name,
-          MAX(?, COALESCE(legacy.paid_through, 0)) + pending.duration_seconds, legacy.id
-        FROM quota_orders AS pending
-        LEFT JOIN quota_orders AS legacy ON legacy.pubkey = pending.pubkey AND legacy.id = (
-          SELECT id FROM quota_orders
-          WHERE pubkey = pending.pubkey AND plan_id = pending.plan_id AND bytes = pending.bytes
-            AND quantity IS NULL AND paid_through IS NOT NULL
-          ORDER BY paid_through DESC, id LIMIT 1
-        )
-        WHERE pending.payment_hash = ? AND pending.quantity IS NOT NULL AND pending.paid_through IS NULL
-        ON CONFLICT (pubkey, plan_id, bytes) DO UPDATE SET
-          paid_through = MAX(quota_prepaid_storage.paid_through, ?) +
-            (SELECT duration_seconds FROM quota_orders WHERE payment_hash = ?),
-          plan_name = excluded.plan_name`,
-      args: [confirmedAt, order.paymentHash, confirmedAt, order.paymentHash],
+      sql: `INSERT OR IGNORE INTO quota_purchase_events
+        (provider, purchase_id, pubkey, plan_id, bytes, plan_name, duration_seconds, confirmed_at, in_prepaid)
+        SELECT 'lightning', payment_hash, pubkey, plan_id, bytes, plan_name, duration_seconds, ?, quantity IS NOT NULL
+        FROM quota_orders WHERE payment_hash = ? AND paid_through IS NULL`,
+      args: [confirmedAt, order.paymentHash],
     },
+    ...replayPrepaidPurchase("lightning", order.paymentHash),
     {
       sql: `UPDATE quota_orders AS o
         SET paid_through = CASE
@@ -372,7 +366,7 @@ export async function refreshOrder(db: Client, config: LNbitsConfig, order: Stor
       args: [confirmedAt, order.paymentHash],
     },
   ], "write");
-  return { ...order, paidThrough: Number(result.rows[0].paid_through) };
+  return { ...order, paidThrough: Number(results.at(-1)!.rows[0].paid_through) };
 }
 
 /** Reconcile recent invoices even when a client closes checkout or the server restarts. */

@@ -256,11 +256,21 @@ Deno.test({
       assert(paidRetention.protectedUntil > purchase.paidThrough);
       config.storagePlans.freeProtectedBytes = 5;
 
+      // Shift the authoritative payment timeline as well as its projection to
+      // simulate elapsed time without waiting or changing the process clock.
       const setPaidThrough = (paidThrough: number) =>
-        db.execute({
-          sql: "UPDATE quota_prepaid_storage SET paid_through = ? WHERE pubkey = ? AND plan_id = ?",
-          args: [paidThrough, getPublicKey(second), small.planId],
-        });
+        db.batch([
+          {
+            sql: `UPDATE quota_purchase_events SET confirmed_at = confirmed_at + ? - (
+              SELECT paid_through FROM quota_prepaid_storage WHERE pubkey = ? AND plan_id = ?
+            ) WHERE pubkey = ? AND plan_id = ? AND in_prepaid = 1`,
+            args: [paidThrough, getPublicKey(second), small.planId, getPublicKey(second), small.planId],
+          },
+          {
+            sql: "UPDATE quota_prepaid_storage SET paid_through = ? WHERE pubkey = ? AND plan_id = ?",
+            args: [paidThrough, getPublicKey(second), small.planId],
+          },
+        ], "write");
       const nearExpiry = NOW() + 15 * DAY;
       await setPaidThrough(nearExpiry);
       const newRequest = { ...orderRequest, quantity: 1, requestId: crypto.randomUUID() };

@@ -83,3 +83,39 @@ local match, describe the blob as unmatched and avoid implying it is safe to del
 
 See the [Blossom documents](https://github.com/hzrd149/blossom) and [NIP-98](https://github.com/nostr-protocol/nips/blob/master/98.md) for standard endpoint and
 auth behavior.
+
+## Taskify App Store purchases
+
+Taskify can sell one non-renewing product, `solife.me.Taskify.Native.blossom.storage.30days`, for the app bundle `solife.me.Taskify.Native`. Each purchase adds
+2,592,000 seconds to the mapped plan. Apple and Lightning top-ups for the same plan ID and byte amount carry forward unused time. A first-time Apple activation
+starts its term when Blossom confirms the grant, or at the end of any remaining time in that bucket. Retrying a transaction does not add time.
+
+In StartOS, open **Actions → Configure Blossom Server → Storage** and enable storage plans. Create the plan in Blossom Admin, then copy its displayed ID and
+exact byte amount along with Taskify's numeric App Store app ID. Leave **Enable New Taskify App Store Sales** off initially. In a YAML installation the
+equivalent settings are under `storagePlans.apple` in [config.example.yml](../config.example.yml). The product mapping is saved on the first successful
+checkout. Changing the plan ID or its capacity disables new checkouts for this product while existing purchases retain the original terms. Use a separate
+product for a different capacity. Disable the sales toggle to pause new sales while keeping activation, restore, and notifications online.
+
+Register `https://<blossom-host>/api/storage/apple/notifications` as the **App Store Server Notifications V2** URL in App Store Connect. The endpoint
+authenticates Apple's signed payload and nested transaction. The server pins Apple Root CA G3 and performs online certificate revocation checks, so allow
+outbound access to Apple's OCSP responder. Signed-data verification requires no App Store Connect private key. Keep any credentials used for App Store Connect
+operations or notification history on the operator side. [Apple PKI](https://www.apple.com/certificateauthority/) and
+[App Store Server Notifications](https://developer.apple.com/documentation/appstoreservernotifications).
+
+Use **Taskify App Store Sandbox** only on a dedicated test installation with a separate hostname, database, and blob volume. Set that instance's URL in the App
+Store Connect sandbox notification configuration and use it in the test client. The database is bound to its configured Apple environment and a sandbox database
+cannot start as a production server. Production verifies only production transactions.
+
+### Rollout
+
+1. Back up the StartOS service volume, including its SQLite database, and verify the upgrade on a copy. The migration preserves existing paid-through dates,
+   pending LNbits invoices, and complimentary grants. Refunds affect future capacity calculations while the server honors protection timestamps it already
+   issued to individual attachments.
+2. Smoke-test the packaged service using the dedicated sandbox instance. Run a purchase, restore it with the same Nostr identity, check wrong-account rejection,
+   and deliver a V2 test notification. Confirm Apple's refund and reversal delivery and verify both the storage summary and existing attachment protection
+   dates. Confirm the instance can reach Apple's OCSP responder.
+3. Configure production with sales paused, register the production V2 URL, verify delivery, and check the existing Lightning storage summary and invoices.
+   Enable sales only after Taskify's production App Store product and the Blossom mapping have been verified.
+4. If sales need to stop, turn off the sales toggle and preserve the database and notification URL. Keep the upgraded server online to honor paid receipts. If
+   notifications were missed, recover their signed payloads from Apple's notification history and replay them through the configured endpoint.
+   [Apple notification delivery and recovery](https://developer.apple.com/documentation/appstoreservernotifications/responding-to-app-store-server-notifications).

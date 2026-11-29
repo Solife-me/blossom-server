@@ -25,7 +25,13 @@ const buttonClass = "rounded bg-purple-700 px-3 py-2 text-sm font-medium text-wh
 
 const TierForm: FC<{ tier?: StorageTier }> = ({ tier }) => (
   <form method="post" action={`/admin/storage/plans/${tier?.id ?? "new"}`} class="grid gap-3 rounded border border-gray-800 p-4">
-    {!tier && <h3 class="font-semibold">Add a plan</h3>}
+    {tier
+      ? (
+        <p class="break-all text-sm text-gray-400">
+          Plan ID <code>{tier.id}</code> · {tier.bytes.toLocaleString("en-US")} bytes
+        </p>
+      )
+      : <h3 class="font-semibold">Add a plan</h3>}
     <label>
       Plan name
       <input type="text" name="name" maxlength={60} required value={tier?.name ?? ""} placeholder="1 GB" class={fieldClass} />

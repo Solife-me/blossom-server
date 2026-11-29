@@ -124,6 +124,19 @@ const dict = {
   'Total Storage per User': 120,
   'Free allowance for all uploads per Nostr account, including protected uploads. Paid plans and grants add to both allowances.': 121,
   'Protected storage per user must fit within the total per-user storage limit.': 122,
+  'Taskify App Store App ID': 123,
+  'Numeric Apple ID from App Store Connect. Zero leaves Apple purchases unconfigured.': 124,
+  'Taskify App Store Storage Plan ID': 125,
+  'ID of an existing plan in Blossom Admin.': 126,
+  'Enter a Blossom storage plan ID or leave blank when Apple purchases are unconfigured.': 127,
+  'Taskify App Store Storage Plan Bytes': 128,
+  'Exact byte amount from the mapped plan. Use zero when Apple purchases are unconfigured.': 129,
+  'Enable New Taskify App Store Sales': 130,
+  'Turn off to pause new sales while keeping purchase activation, restoration, and refunds available.': 131,
+  'Taskify App Store Sandbox': 132,
+  'Use only on a separate test installation with its own storage and database.': 133,
+  'Enable storage plans and enter a plan ID and byte amount to configure Taskify App Store purchases.': 134,
+  'Enter the Taskify App Store App ID before enabling Apple sales or sandbox mode.': 135,
 } as const
 
 export type I18nKey = keyof typeof dict

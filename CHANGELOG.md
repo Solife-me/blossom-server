@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 6.5.0:8 - 2026-11-29
+
+### Minor Changes
+
+- Add optional Taskify App Store purchases for 30 days of protected storage, with shared Lightning top-ups and support for Apple refunds and restorations.
+
 ## 6.5.0:7 - 2026-11-25
 
 ### Minor Changes

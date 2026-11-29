@@ -96,6 +96,19 @@ export function buildBlossomConfig(
             },
           }
         : {}),
+      ...(settings.storage['apple-app-id'] > 0
+        ? {
+            apple: {
+              appAppleId: settings.storage['apple-app-id'],
+              planId: asString(settings.storage['apple-plan-id']),
+              bytes: settings.storage['apple-plan-bytes'],
+              environment: settings.storage['apple-sandbox']
+                ? 'Sandbox'
+                : 'Production',
+              salesEnabled: settings.storage['apple-sales-enabled'],
+            },
+          }
+        : {}),
     },
     upload: {
       enabled: booleanOrDefault(settings.upload.enabled, true),

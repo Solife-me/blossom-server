@@ -149,6 +149,55 @@ export const settingsInputSpec = InputSpec.of({
           },
         ],
       }),
+      'apple-app-id': Value.number({
+        name: i18n('Taskify App Store App ID'),
+        description: i18n(
+          'Numeric Apple ID from App Store Connect. Zero leaves Apple purchases unconfigured.',
+        ),
+        required: true,
+        default: 0,
+        min: 0,
+        integer: true,
+      }),
+      'apple-plan-id': Value.text({
+        name: i18n('Taskify App Store Storage Plan ID'),
+        description: i18n('ID of an existing plan in Blossom Admin.'),
+        required: true,
+        default: '',
+        patterns: [
+          {
+            regex:
+              '^(?:legacy-[1-9][0-9]{0,15}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$',
+            description: i18n(
+              'Enter a Blossom storage plan ID or leave blank when Apple purchases are unconfigured.',
+            ),
+          },
+        ],
+      }),
+      'apple-plan-bytes': Value.number({
+        name: i18n('Taskify App Store Storage Plan Bytes'),
+        description: i18n(
+          'Exact byte amount from the mapped plan. Use zero when Apple purchases are unconfigured.',
+        ),
+        required: true,
+        default: 0,
+        min: 0,
+        integer: true,
+      }),
+      'apple-sales-enabled': Value.toggle({
+        name: i18n('Enable New Taskify App Store Sales'),
+        description: i18n(
+          'Turn off to pause new sales while keeping purchase activation, restoration, and refunds available.',
+        ),
+        default: false,
+      }),
+      'apple-sandbox': Value.toggle({
+        name: i18n('Taskify App Store Sandbox'),
+        description: i18n(
+          'Use only on a separate test installation with its own storage and database.',
+        ),
+        default: false,
+      }),
       rules: Value.list(
         List.obj(
           {
@@ -538,6 +587,30 @@ export const configure = sdk.Action.withInput(
       throw new Error(
         i18n(
           'Turn on authentication for each enabled upload, mirror, and media endpoint before enabling storage plans.',
+        ),
+      )
+    }
+
+    if (
+      settings.storage['apple-app-id'] > 0 &&
+      (!settings.storage['enable-storage-plans'] ||
+        !settings.storage['apple-plan-id'].trim() ||
+        settings.storage['apple-plan-bytes'] <= 0)
+    ) {
+      throw new Error(
+        i18n(
+          'Enable storage plans and enter a plan ID and byte amount to configure Taskify App Store purchases.',
+        ),
+      )
+    }
+    if (
+      settings.storage['apple-app-id'] === 0 &&
+      (settings.storage['apple-sales-enabled'] ||
+        settings.storage['apple-sandbox'])
+    ) {
+      throw new Error(
+        i18n(
+          'Enter the Taskify App Store App ID before enabling Apple sales or sandbox mode.',
         ),
       )
     }

@@ -112,7 +112,7 @@ storage:
   #   - type: "*"
   #     expiration: 1 week
 
-# Per-account storage plans and optional Lightning checkout
+# Per-account storage plans and optional Lightning and Taskify App Store checkout
 storagePlans:
   enabled: false
   # Defaults to 500 GB when plans are enabled. Set explicitly to enforce the
@@ -123,6 +123,12 @@ storagePlans:
   # lnbits:
   #   url: "http://lnbits.internal:5000"
   #   invoiceKey: "${LNBITS_INVOICE_KEY}"
+  # apple:
+  #   environment: Production # Sandbox requires a separate test installation and database
+  #   appAppleId: 1234567890 # Numeric Taskify Apple ID from App Store Connect
+  #   planId: "00000000-0000-4000-8000-000000000000" # Replace with an existing plan ID
+  #   bytes: 500000000 # Exact capacity of the mapped plan
+  #   salesEnabled: false # Keep configured to allow activation, restores, and refunds
 
 # ---------------------------------------------------------------------------
 # Upload  (BUD-02 / BUD-06)

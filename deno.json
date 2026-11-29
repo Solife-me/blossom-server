@@ -43,6 +43,7 @@
     "exclude": [".planning", ".gsd", "startos"]
   },
   "imports": {
+    "@apple/app-store-server-library": "npm:@apple/app-store-server-library@3.1.0",
     "@bradenmacdonald/s3-lite-client": "jsr:@bradenmacdonald/s3-lite-client@^0.9.5",
     "@hono/hono": "jsr:@hono/hono@^4.13.11",
     "@libsql/client": "npm:@libsql/client@^0.17.0",

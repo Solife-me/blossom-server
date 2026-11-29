@@ -17,6 +17,10 @@ import { onError } from "./middleware/errors.ts";
 import { requestLogger } from "./middleware/logger.ts";
 import { envelopeAdmissionMiddleware } from "./middleware/envelope.ts";
 
+import type { AppleVerifier } from "./apple/verification.ts";
+import { createAppleVerifier } from "./apple/verification.ts";
+import { bindAppleEnvironment } from "./quota/apple-purchases.ts";
+import { APPLE_NOTIFICATIONS_PATH, buildAppleNotificationsRouter } from "./routes/apple-notifications.ts";
 import { buildStoragePlansRouter } from "./routes/storage-plans.ts";
 import { buildBlossomRouter } from "./routes/blossom-router.ts";
 import { buildLandingRouter, PUBLIC_DIR, warnIfStylesheetMissing } from "./routes/landing.tsx";
@@ -24,6 +28,7 @@ import { isStaticCandidate } from "./utils/url.ts";
 
 export interface BuildAppOptions {
   staticMiddleware?: MiddlewareHandler;
+  appleVerifier?: AppleVerifier;
 }
 
 export async function buildApp(
@@ -83,7 +88,11 @@ export async function buildApp(
     app.route("/admin", buildAdminRouter(db, storage, config));
   }
 
-  if (config.storagePlans.enabled) app.route("/api/storage/v1", buildStoragePlansRouter(db, config));
+  const apple = config.storagePlans.apple;
+  await bindAppleEnvironment(db, apple);
+  const appleVerifier = apple ? (options.appleVerifier ?? await createAppleVerifier(apple)) : undefined;
+  if (appleVerifier) app.route(APPLE_NOTIFICATIONS_PATH, buildAppleNotificationsRouter(db, appleVerifier));
+  if (config.storagePlans.enabled) app.route("/api/storage/v1", buildStoragePlansRouter(db, config, appleVerifier));
 
   // Blossom protocol routes (BUDs 01/02/04/05/06/09) — collected in a single
   // sub-app with its own BUD-01-compliant onError (text/plain + X-Reason).
