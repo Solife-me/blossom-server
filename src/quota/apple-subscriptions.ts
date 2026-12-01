@@ -3,7 +3,7 @@ import type { Client } from "@libsql/client";
 import { z } from "zod";
 import { appleAccountToken, appleEnvironment, appleTimestamp, appleTransactionId, SUBSCRIPTION_PRODUCTS, TASKIFY_BUNDLE_ID } from "../apple/catalog.ts";
 import type { AppleConfig } from "../apple/verification.ts";
-import { nowSeconds, StoragePolicyError, storedBytes } from "./storage.ts";
+import { nowSeconds, StoragePolicyError, storedBytes, withBlobMutation } from "./storage.ts";
 
 const periodSchema = z.object({
   bundleId: z.literal(TASKIFY_BUNDLE_ID),
@@ -141,14 +141,15 @@ export async function recordSubscriptionPeriod(
   const { environment, originalTransactionId: originalId, transactionId, appAccountToken: token } = period;
   const product = SUBSCRIPTION_PRODUCTS.get(period.productId)!;
 
-  const results = await db.batch([
-    {
-      sql: `INSERT OR IGNORE INTO quota_apple_subscription_owners (environment, original_id, pubkey)
+  const results = await withBlobMutation(db, () =>
+    db.batch([
+      {
+        sql: `INSERT OR IGNORE INTO quota_apple_subscription_owners (environment, original_id, pubkey)
         SELECT ?, ?, pubkey FROM quota_apple_accounts WHERE token = ? AND ? != 'poll' AND (? IS NULL OR pubkey = ?)`,
-      args: [environment, originalId, token ?? null, source, account, account],
-    },
-    {
-      sql: `INSERT INTO quota_apple_subscription_periods
+        args: [environment, originalId, token ?? null, source, account, account],
+      },
+      {
+        sql: `INSERT INTO quota_apple_subscription_periods
         (environment, transaction_id, original_id, product_id, plan_id, plan_name, bytes, purchased_at,
          transaction_signed_at, status_signed_at, state, expires_at, will_auto_renew)
         SELECT :environment, :transactionId, :originalId, :productId, :planId,
@@ -178,31 +179,31 @@ export async function recordSubscriptionPeriod(
             OR (excluded.status_signed_at = status_signed_at AND excluded.state = 'revoked' AND state != 'revoked')
             OR (status_signed_at = 0 AND excluded.status_signed_at = 0 AND excluded.transaction_signed_at > transaction_signed_at)
           END`,
-      args: {
-        environment,
-        transactionId,
-        originalId,
-        productId: period.productId,
-        planId: product.planId,
-        planName: product.planName,
-        bytes: product.bytes,
-        purchaseDate: period.purchaseDate,
-        transactionSignedAt: period.signedDate,
-        statusSignedAt: status.signedAt,
-        state: status.state,
-        expiresAt: status.expiresAt,
-        willAutoRenew: status.willAutoRenew,
-        token: token ?? null,
-        account,
-        source,
-        isRenewal: Number(period.transactionReason === TransactionReason.RENEWAL),
+        args: {
+          environment,
+          transactionId,
+          originalId,
+          productId: period.productId,
+          planId: product.planId,
+          planName: product.planName,
+          bytes: product.bytes,
+          purchaseDate: period.purchaseDate,
+          transactionSignedAt: period.signedDate,
+          statusSignedAt: status.signedAt,
+          state: status.state,
+          expiresAt: status.expiresAt,
+          willAutoRenew: status.willAutoRenew,
+          token: token ?? null,
+          account,
+          source,
+          isRenewal: Number(period.transactionReason === TransactionReason.RENEWAL),
+        },
       },
-    },
-    // A client may submit a newer copy of the transaction without renewal
-    // information. Preserve that observation even when lifecycle state wins.
-    ...(source === "client"
-      ? [{
-        sql: `UPDATE quota_apple_subscription_periods SET transaction_signed_at = :signedAt
+      // A client may submit a newer copy of the transaction without renewal
+      // information. Preserve that observation even when lifecycle state wins.
+      ...(source === "client"
+        ? [{
+          sql: `UPDATE quota_apple_subscription_periods SET transaction_signed_at = :signedAt
         WHERE environment = :environment AND transaction_id = :transactionId
           AND original_id = :originalId AND product_id = :productId AND transaction_signed_at < :signedAt
           AND EXISTS (
@@ -210,26 +211,26 @@ export async function recordSubscriptionPeriod(
             WHERE o.environment = :environment AND o.original_id = :originalId AND o.pubkey = :account
               AND (a.token = :token OR (:token IS NULL AND :isRenewal))
           )`,
-        args: {
-          environment,
-          transactionId,
-          originalId,
-          productId: period.productId,
-          signedAt: period.signedDate,
-          account,
-          token: token ?? null,
-          isRenewal: Number(period.transactionReason === TransactionReason.RENEWAL),
-        },
-      }]
-      : []),
-    {
-      sql: `SELECT o.pubkey AS owner, a.pubkey AS token_owner, p.expires_at FROM (SELECT 1)
+          args: {
+            environment,
+            transactionId,
+            originalId,
+            productId: period.productId,
+            signedAt: period.signedDate,
+            account,
+            token: token ?? null,
+            isRenewal: Number(period.transactionReason === TransactionReason.RENEWAL),
+          },
+        }]
+        : []),
+      {
+        sql: `SELECT o.pubkey AS owner, a.pubkey AS token_owner, p.expires_at FROM (SELECT 1)
         LEFT JOIN quota_apple_subscription_owners AS o ON o.environment = ? AND o.original_id = ?
         LEFT JOIN quota_apple_accounts AS a ON a.token = ?
         LEFT JOIN quota_apple_subscription_periods AS p ON p.environment = ? AND p.transaction_id = ? AND p.original_id = ?`,
-      args: [environment, originalId, token ?? null, environment, transactionId, originalId],
-    },
-  ], "write");
+        args: [environment, originalId, token ?? null, environment, transactionId, originalId],
+      },
+    ], "write"));
   if (source !== "client") return;
   const row = results.at(-1)!.rows[0];
   if ((row.owner && row.owner !== account) || (row.token_owner && row.token_owner !== account)) return { code: "account_mismatch" } as const;
