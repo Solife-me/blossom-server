@@ -275,7 +275,7 @@ Deno.test({
       await setPaidThrough(nearExpiry);
       const oldProtection = NOW() - DAY;
       await setProtection(second, oldProtection);
-      assertEquals((await upload(second, "second")).status, 200);
+      assertEquals((await upload(second, "second", "standard")).status, 200);
       const beforeTopUp = (await (await api(second, "GET", "/blobs")).json()).blobs;
       assertEquals(beforeTopUp.find((blob: { sha256: string }) => blob.sha256 === sha256).protectedUntil, nearExpiry);
       assertEquals(beforeTopUp.find((blob: { sha256: string }) => blob.sha256 === standardHash).tier, "standard");
