@@ -1,5 +1,11 @@
 # blossom-server
 
+## 6.5.0:12 - 2026-12-01
+
+### Minor Changes
+
+- Automatically continue protection for previously protected uploads that fit in a renewed paid storage allowance.
+
 ## 6.5.0:11 - 2026-11-30
 
 ### Minor Changes
