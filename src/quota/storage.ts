@@ -56,11 +56,12 @@ interface Allowance {
   protectedUsed: number;
   permanentExtra: number;
   paid: { bytes: number; paidThrough: number }[];
+  appleSubscription?: { productId: string; state: string; expiresAt: number; willAutoRenew: boolean | null };
   paidPlans: { planId: string; planName: string; bytes: number; paidThrough: number; legacyOrderId: string | null }[];
 }
 
 async function allowance(db: Client, pubkey: string, now: number, includePlanHistory = false): Promise<Allowance> {
-  const [usage, grants, orders] = await db.batch([
+  const [usage, grants, orders, subscriptions] = await db.batch([
     {
       sql: `SELECT COALESCE(SUM(b.size), 0) AS total_used,
         COALESCE(SUM(CASE WHEN o.protected_until > ? THEN b.size ELSE 0 END), 0) AS protected_used
@@ -74,18 +75,40 @@ async function allowance(db: Client, pubkey: string, now: number, includePlanHis
           SELECT *, ROW_NUMBER() OVER (
             PARTITION BY plan_id, bytes ORDER BY legacy_order_id IS NOT NULL, paid_through DESC, legacy_order_id
           ) AS plan_rank
-          FROM quota_paid_capacity WHERE pubkey = ?
+          FROM quota_prepaid_capacity WHERE pubkey = ?
         ) SELECT * FROM ranked WHERE plan_rank = 1 OR paid_through > ? ORDER BY paid_through DESC`
         : "SELECT bytes, paid_through FROM quota_paid_capacity WHERE pubkey = ? AND paid_through > ? ORDER BY paid_through DESC",
       args: [pubkey, now],
     },
+    ...(includePlanHistory
+      ? [{
+        sql: "SELECT product_id, bytes, state, expires_at, will_auto_renew FROM quota_current_apple_subscription WHERE pubkey = ?",
+        args: [pubkey],
+      }]
+      : []),
   ], "read");
+  const paid = orders.rows.filter((row) => Number(row.paid_through) > now)
+    .map((row) => ({ bytes: Number(row.bytes), paidThrough: Number(row.paid_through) }));
+  const subscription = subscriptions?.rows[0];
+  const expiresAt = Math.floor(Number(subscription?.expires_at ?? 0) / 1000);
+  const subscribed = subscription?.state === "active" || subscription?.state === "grace_period";
+  if (subscribed && expiresAt > now) {
+    paid.push({ bytes: Number(subscription.bytes), paidThrough: expiresAt });
+    paid.sort((a, b) => b.paidThrough - a.paidThrough);
+  }
   return {
     totalUsed: Number(usage.rows[0].total_used),
     protectedUsed: Number(usage.rows[0].protected_used),
     permanentExtra: Number(grants.rows[0]?.bytes ?? 0),
-    paid: orders.rows.filter((row) => Number(row.paid_through) > now)
-      .map((row) => ({ bytes: Number(row.bytes), paidThrough: Number(row.paid_through) })),
+    paid,
+    appleSubscription: subscription
+      ? {
+        productId: String(subscription.product_id),
+        state: subscribed && expiresAt <= now ? "expired" : String(subscription.state),
+        expiresAt,
+        willAutoRenew: subscription.will_auto_renew === null ? null : subscription.will_auto_renew === 1,
+      }
+      : undefined,
     paidPlans: includePlanHistory
       ? orders.rows.map((row) => ({
         planId: String(row.plan_id),
@@ -96,6 +119,79 @@ async function allowance(db: Client, pubkey: string, now: number, includePlanHis
       }))
       : [],
   };
+}
+
+export const PROTECTED_UPLOAD_BACKFILL_ID = "protect-existing-uploads-v1";
+
+export interface ProtectedUploadBackfillResult {
+  status: "completed" | "already_completed" | "disabled";
+  ownersProtected: number;
+  bytesProtected: number;
+}
+
+/**
+ * One-time migration for uploads created before protected storage became the
+ * default. Newest uploads are considered first, and files that do not fit are
+ * skipped without consuming allocation for older uploads.
+ */
+export async function backfillProtectedUploads(
+  db: Client,
+  config: Config,
+  now = nowSeconds(),
+): Promise<ProtectedUploadBackfillResult> {
+  if (!config.storagePlans.enabled) {
+    return { status: "disabled", ownersProtected: 0, bytesProtected: 0 };
+  }
+
+  const existing = await db.execute({
+    sql: "SELECT 1 FROM quota_data_migrations WHERE id = ?",
+    args: [PROTECTED_UPLOAD_BACKFILL_ID],
+  });
+  if (existing.rows.length > 0) {
+    return { status: "already_completed", ownersProtected: 0, bytesProtected: 0 };
+  }
+
+  const candidates = await db.execute({
+    sql: `SELECT o.pubkey, o.blob AS sha256, b.size
+      FROM owners AS o JOIN blobs AS b ON b.sha256 = o.blob
+      WHERE o.pubkey != 'anonymous' AND (o.protected_until IS NULL OR o.protected_until <= ?)
+      ORDER BY o.pubkey, b.uploaded DESC, b.sha256`,
+    args: [now],
+  });
+
+  let accountPubkey = "";
+  let account: Allowance | undefined;
+  let ownersProtected = 0;
+  let bytesProtected = 0;
+
+  for (const row of candidates.rows) {
+    const pubkey = String(row.pubkey);
+    const size = Number(row.size);
+    if (pubkey !== accountPubkey) {
+      accountPubkey = pubkey;
+      account = await allowance(db, pubkey, now);
+    }
+
+    const date = protectionDate(config, account!, account!.protectedUsed + size, now);
+    if (!date) continue;
+
+    const updated = await db.execute({
+      sql: `UPDATE owners SET protected_until = ?
+        WHERE blob = ? AND pubkey = ? AND (protected_until IS NULL OR protected_until <= ?)`,
+      args: [date, String(row.sha256), pubkey, now],
+    });
+    if (updated.rowsAffected === 0) continue;
+
+    account!.protectedUsed += size;
+    ownersProtected++;
+    bytesProtected += size;
+  }
+
+  await db.execute({
+    sql: "INSERT OR IGNORE INTO quota_data_migrations (id, completed_at) VALUES (?, ?)",
+    args: [PROTECTED_UPLOAD_BACKFILL_ID, now],
+  });
+  return { status: "completed", ownersProtected, bytesProtected };
 }
 
 export async function storedBytes(db: Client): Promise<number> {
@@ -112,6 +208,7 @@ export async function storageUsage(db: Client, config: Config, pubkey: string, n
     permanentExtraBytes: current.permanentExtra,
     paidStorage: current.paid,
     paidPlans: current.paidPlans,
+    appleSubscription: current.appleSubscription,
     serverTime: now,
     protectionSeconds: YEAR,
     renewalWindowSeconds: RENEWAL_WINDOW,

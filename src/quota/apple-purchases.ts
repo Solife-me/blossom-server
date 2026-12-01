@@ -1,6 +1,6 @@
 import type { Client, InStatement } from "@libsql/client";
 import type { AppleConfig } from "../apple/verification.ts";
-import { STORAGE_DURATION_SECONDS, STORAGE_PRODUCT_ID } from "../apple/verification.ts";
+import { STORAGE_DURATION_SECONDS, STORAGE_PRODUCT_ID } from "../apple/catalog.ts";
 import { checkCheckoutCapacity } from "./billing.ts";
 import { replayPrepaidPurchase } from "./purchase-history.ts";
 import { nowSeconds } from "./storage.ts";
@@ -25,18 +25,19 @@ export async function bindAppleEnvironment(db: Client, apple?: AppleConfig) {
 }
 
 export async function appleOffers(db: Client, apple: AppleConfig) {
-  if (!apple.salesEnabled) return [];
+  if (!apple.salesEnabled || apple.planId === undefined || apple.bytes === undefined) return [];
+  const { planId, bytes } = apple;
   const { rows } = await db.execute({
     sql: `SELECT COALESCE(o.plan_name, t.name) AS name
       FROM quota_tiers AS t LEFT JOIN quota_apple_offer AS o ON o.product_id = ?
       WHERE t.id = ? AND t.bytes = ? AND (o.product_id IS NULL OR (o.plan_id = t.id AND o.bytes = t.bytes))`,
-    args: [STORAGE_PRODUCT_ID, apple.planId, apple.bytes],
+    args: [STORAGE_PRODUCT_ID, planId, bytes],
   });
   return rows.map((row) => ({
     productId: STORAGE_PRODUCT_ID,
-    planId: apple.planId,
+    planId,
     planName: String(row.name),
-    bytes: apple.bytes,
+    bytes,
     durationSeconds: STORAGE_DURATION_SECONDS,
   }));
 }

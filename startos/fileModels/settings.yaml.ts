@@ -29,6 +29,9 @@ export const settingsDefaults = {
     'apple-plan-bytes': 0,
     'apple-sales-enabled': false,
     'apple-sandbox': false,
+    'apple-subscription-group': '',
+    'apple-issuer-id': '',
+    'apple-key-id': '',
     rules: DEFAULT_STORAGE_RULES,
   },
   upload: {
@@ -125,6 +128,9 @@ export const settingsShape = z.looseObject({
       'apple-plan-bytes': z.number().int().min(0).catch(0),
       'apple-sales-enabled': z.boolean().catch(false),
       'apple-sandbox': z.boolean().catch(false),
+      'apple-subscription-group': z.string().catch(''),
+      'apple-issuer-id': z.string().catch(''),
+      'apple-key-id': z.string().catch(''),
       rules: z.array(storageRuleShape).catch(settingsDefaults.storage.rules),
     })
     .catch(settingsDefaults.storage),

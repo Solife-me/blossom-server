@@ -94,20 +94,20 @@ Deno.test({
       assertEquals((await app.request(ORIGIN + "/api/storage/v1")).status, 401);
       assertEquals((await api(auth, "GET", "")).status, 200);
 
-      const preflight = await upload(auth, "first", "protected", "HEAD");
+      const preflight = await upload(auth, "first", undefined, "HEAD");
       assertEquals(preflight.status, 200);
       assertEquals(preflight.headers.get("X-Blossom-Retention"), "protected");
       const { total: preflightUsage, renewalWindowSeconds } = await (await api(auth, "GET", "")).json();
       assertEquals(preflightUsage.usedBytes, 0);
       assertEquals(renewalWindowSeconds, 90 * 86_400);
 
-      const protectedUpload = await upload(auth, "first", "protected");
+      const protectedUpload = await upload(auth, "first");
       assertEquals(protectedUpload.status, 201);
       const protectedUntil = protectedUpload.headers.get("X-Blossom-Protected-Until");
       const { sha256 } = await protectedUpload.json();
       assert(Number(protectedUntil) > NOW() + 364 * 86_400);
 
-      const duplicate = await upload(auth, "first", "protected");
+      const duplicate = await upload(auth, "first");
       assertEquals(duplicate.status, 200);
       assertEquals(duplicate.headers.get("X-Blossom-Protected-Until"), protectedUntil);
       assertEquals((await upload(second, "first")).status, 200);

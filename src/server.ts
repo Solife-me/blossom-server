@@ -91,7 +91,7 @@ export async function buildApp(
   const apple = config.storagePlans.apple;
   await bindAppleEnvironment(db, apple);
   const appleVerifier = apple ? (options.appleVerifier ?? await createAppleVerifier(apple)) : undefined;
-  if (appleVerifier) app.route(APPLE_NOTIFICATIONS_PATH, buildAppleNotificationsRouter(db, appleVerifier));
+  if (apple && appleVerifier) app.route(APPLE_NOTIFICATIONS_PATH, buildAppleNotificationsRouter(db, apple, appleVerifier));
   if (config.storagePlans.enabled) app.route("/api/storage/v1", buildStoragePlansRouter(db, config, appleVerifier));
 
   // Blossom protocol routes (BUDs 01/02/04/05/06/09) — collected in a single

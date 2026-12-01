@@ -19,8 +19,11 @@ import type { IBlobStorage } from "./src/storage/interface.ts";
 import { LocalStorage } from "./src/storage/local.ts";
 import { S3Storage } from "./src/storage/s3.ts";
 import { initPool } from "./src/workers/pool.ts";
+import { startAppleReconciliation } from "./src/apple/reconciliation.ts";
+import { createAppleAPI, createAppleVerifier } from "./src/apple/verification.ts";
 import { buildApp } from "./src/server.ts";
 import { reconcileOrders } from "./src/quota/billing.ts";
+import { backfillProtectedUploads } from "./src/quota/storage.ts";
 import { createPruneState, pruneStorage } from "./src/prune/prune.ts";
 import { startModeration } from "./src/moderation/service.ts";
 import { checkRuntimeSecurity, describeRuntimeSecurity } from "./src/utils/runtime.ts";
@@ -72,6 +75,13 @@ if (!dbConfig.url) {
 // Init database
 const db = await initDb(dbConfig);
 console.log("  Database: ready");
+
+const protectedBackfill = await backfillProtectedUploads(db, config);
+if (protectedBackfill.status === "completed") {
+  console.log(
+    `  Protected backfill: ${protectedBackfill.ownersProtected} uploads (${protectedBackfill.bytesProtected} bytes)`,
+  );
+}
 
 // Init storage
 let storage: IBlobStorage;
@@ -136,7 +146,11 @@ if (config.dashboard.enabled) {
 }
 
 // Build Hono app (async — landing router loads the prebuilt client JS at startup).
-const app = await buildApp(db, storage, config);
+const apple = config.storagePlans.apple;
+const appleVerifier = apple ? await createAppleVerifier(apple) : undefined;
+const appleAPI = apple ? await createAppleAPI(apple) : undefined;
+const app = await buildApp(db, storage, config, { appleVerifier });
+const stopAppleReconciliation = apple && appleVerifier && appleAPI ? startAppleReconciliation(db, apple, appleVerifier, appleAPI) : undefined;
 
 // Background media moderation. Upload completion only inserts a queue row;
 // inference runs outside the request path so public upload latency is unchanged.
@@ -245,6 +259,7 @@ const shutdown = () => {
   if (pruneTimeout !== undefined) clearTimeout(pruneTimeout);
   moderation.stop();
   if (reconciliationTimeout !== undefined) clearTimeout(reconciliationTimeout);
+  stopAppleReconciliation?.();
   pool.shutdown();
   server.shutdown();
   db.close();

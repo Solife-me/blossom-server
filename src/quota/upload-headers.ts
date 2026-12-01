@@ -5,7 +5,8 @@ import type { Retention, RetentionMode } from "./storage.ts";
 
 export function retentionMode(auth?: NostrEvent): RetentionMode {
   const mode = auth?.tags.find((tag) => tag[0] === "retention")?.[1];
-  return mode === "protected" || mode === "prefer-protected" ? mode : "standard";
+  if (mode === "protected" || mode === "prefer-protected" || mode === "standard") return mode;
+  return "prefer-protected";
 }
 
 export function setRetentionHeaders(ctx: Context, config: Config, mode: RetentionMode, result: Retention): void {

@@ -154,7 +154,7 @@ export const settingsInputSpec = InputSpec.of({
         description: i18n(
           'Numeric Apple ID from App Store Connect. Zero leaves Apple purchases unconfigured.',
         ),
-        required: true,
+        required: false,
         default: 0,
         min: 0,
         integer: true,
@@ -162,7 +162,7 @@ export const settingsInputSpec = InputSpec.of({
       'apple-plan-id': Value.text({
         name: i18n('Taskify App Store Storage Plan ID'),
         description: i18n('ID of an existing plan in Blossom Admin.'),
-        required: true,
+        required: false,
         default: '',
         patterns: [
           {
@@ -179,10 +179,34 @@ export const settingsInputSpec = InputSpec.of({
         description: i18n(
           'Exact byte amount from the mapped plan. Use zero when Apple purchases are unconfigured.',
         ),
-        required: true,
+        required: false,
         default: 0,
         min: 0,
         integer: true,
+      }),
+      'apple-subscription-group': Value.text({
+        name: i18n('Taskify App Store Subscription Group ID'),
+        description: i18n(
+          'Enter the numeric group ID from App Store Connect. Leave blank to keep recurring subscriptions unconfigured.',
+        ),
+        required: false,
+        default: '',
+      }),
+      'apple-issuer-id': Value.text({
+        name: i18n('App Store Server API Issuer ID'),
+        description: i18n(
+          'Issuer UUID for the server-side In-App Purchase API key.',
+        ),
+        required: false,
+        default: '',
+      }),
+      'apple-key-id': Value.text({
+        name: i18n('App Store Server API Key ID'),
+        description: i18n(
+          'Key ID for the private key file at /data/start9/taskify-app-store-key.p8.',
+        ),
+        required: false,
+        default: '',
       }),
       'apple-sales-enabled': Value.toggle({
         name: i18n('Enable New Taskify App Store Sales'),
@@ -591,26 +615,46 @@ export const configure = sdk.Action.withInput(
       )
     }
 
+    const storage = settings.storage
+    const pilotPlan = storage['apple-plan-id'].trim()
+    const pilotBytes = storage['apple-plan-bytes']
+    const group = storage['apple-subscription-group'].trim()
+    const issuer = storage['apple-issuer-id'].trim()
+    const key = storage['apple-key-id'].trim()
+    const pilotPartial = !!pilotPlan || pilotBytes > 0
+    const subscriptionPartial = !!group || !!issuer || !!key
+    const applePurchaseConfigured = !!pilotPlan || !!group
+    const appleFeatureEnabled =
+      storage['apple-sales-enabled'] || storage['apple-sandbox']
+
+    if (pilotPartial && (!pilotPlan || pilotBytes <= 0)) {
+      throw new Error(
+        i18n('Enter both the Taskify pilot plan ID and its byte amount.'),
+      )
+    }
     if (
-      settings.storage['apple-app-id'] > 0 &&
-      (!settings.storage['enable-storage-plans'] ||
-        !settings.storage['apple-plan-id'].trim() ||
-        settings.storage['apple-plan-bytes'] <= 0)
+      subscriptionPartial &&
+      (!/^\d{1,32}$/.test(group) ||
+        !/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(
+          issuer,
+        ) ||
+        !/^[A-Z0-9]{10}$/.test(key))
     ) {
       throw new Error(
         i18n(
-          'Enable storage plans and enter a plan ID and byte amount to configure Taskify App Store purchases.',
+          'Enter a valid subscription group ID, issuer UUID, and App Store Server API key ID.',
         ),
       )
     }
     if (
-      settings.storage['apple-app-id'] === 0 &&
-      (settings.storage['apple-sales-enabled'] ||
-        settings.storage['apple-sandbox'])
+      (applePurchaseConfigured || appleFeatureEnabled) &&
+      (!storage['enable-storage-plans'] ||
+        storage['apple-app-id'] === 0 ||
+        !applePurchaseConfigured)
     ) {
       throw new Error(
         i18n(
-          'Enter the Taskify App Store App ID before enabling Apple sales or sandbox mode.',
+          'Enable storage plans and enter the Taskify app ID and either a pilot plan or a subscription group.',
         ),
       )
     }

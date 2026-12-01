@@ -126,9 +126,14 @@ storagePlans:
   # apple:
   #   environment: Production # Sandbox requires a separate test installation and database
   #   appAppleId: 1234567890 # Numeric Taskify Apple ID from App Store Connect
-  #   planId: "00000000-0000-4000-8000-000000000000" # Replace with an existing plan ID
-  #   bytes: 500000000 # Exact capacity of the mapped plan
+  #   planId: "00000000-0000-4000-8000-000000000000" # Optional 30-day pilot, mapped to an existing plan
+  #   bytes: 500000000 # Exact capacity of the pilot plan
   #   salesEnabled: false # Keep configured to allow activation, restores, and refunds
+  #   subscriptions:
+  #     groupId: "12345678" # Numeric ID of the six-product subscription group
+  #     issuerId: "00000000-0000-4000-8000-000000000000" # In-App Purchase API issuer UUID
+  #     keyId: "ABCDEF1234"
+  #     privateKeyPath: "/data/start9/taskify-app-store-key.p8" # Server-only secret file
 
 # ---------------------------------------------------------------------------
 # Upload  (BUD-02 / BUD-06)

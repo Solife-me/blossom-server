@@ -8,7 +8,7 @@ import { encodeHex } from "@std/encoding/hex";
 import { join } from "@std/path";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import type { AppleVerifier } from "../../src/apple/verification.ts";
-import { STORAGE_DURATION_SECONDS, STORAGE_PRODUCT_ID, TASKIFY_BUNDLE_ID } from "../../src/apple/verification.ts";
+import { STORAGE_DURATION_SECONDS, STORAGE_PRODUCT_ID, TASKIFY_BUNDLE_ID } from "../../src/apple/catalog.ts";
 import { ConfigSchema } from "../../src/config/schema.ts";
 import { initDb } from "../../src/db/client.ts";
 import { getOrder } from "../../src/quota/billing.ts";
@@ -107,6 +107,9 @@ Deno.test("Taskify Apple purchases share migrated Lightning time and reconcile s
   const transactions = new Map<string, JWSTransactionDecodedPayload>();
   const notifications = new Map<string, ResponseBodyV2DecodedPayload>();
   const appleVerifier: AppleVerifier = {
+    verifyAndDecodeRenewalInfo() {
+      return Promise.reject(new Error("Unexpected renewal info for pilot purchase"));
+    },
     verifyAndDecodeTransaction(jws) {
       const payload = transactions.get(jws);
       return payload ? Promise.resolve(payload) : Promise.reject(new Error("Unknown test transaction"));

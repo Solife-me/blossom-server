@@ -60,6 +60,19 @@ export function buildBlossomConfig(
   const dashboardPassword =
     asString(settings.dashboard.password) ||
     asString(dashboardGeneratedPassword)
+  const applePlanId = asString(settings.storage['apple-plan-id'])
+  const applePlanBytes = nonNegativeIntegerOrDefault(
+    settings.storage['apple-plan-bytes'],
+    0,
+  )
+  const appleGroup = asString(settings.storage['apple-subscription-group'])
+  const appleIssuer = asString(settings.storage['apple-issuer-id'])
+  const appleKey = asString(settings.storage['apple-key-id'])
+  const appleConfigured =
+    settings.storage['enable-storage-plans'] &&
+    settings.storage['apple-app-id'] > 0 &&
+    ((!!applePlanId && applePlanBytes > 0) ||
+      (!!appleGroup && !!appleIssuer && !!appleKey))
 
   return {
     publicDomain: asString(settings.network['public-domain']),
@@ -96,12 +109,26 @@ export function buildBlossomConfig(
             },
           }
         : {}),
-      ...(settings.storage['apple-app-id'] > 0
+      ...(appleConfigured
         ? {
             apple: {
               appAppleId: settings.storage['apple-app-id'],
-              planId: asString(settings.storage['apple-plan-id']),
-              bytes: settings.storage['apple-plan-bytes'],
+              ...(applePlanId
+                ? {
+                    planId: applePlanId,
+                    bytes: applePlanBytes,
+                  }
+                : {}),
+              ...(appleGroup
+                ? {
+                    subscriptions: {
+                      groupId: appleGroup,
+                      issuerId: appleIssuer,
+                      keyId: appleKey,
+                      privateKeyPath: '/data/start9/taskify-app-store-key.p8',
+                    },
+                  }
+                : {}),
               environment: settings.storage['apple-sandbox']
                 ? 'Sandbox'
                 : 'Production',

@@ -23,6 +23,10 @@ grants stay active until their original expiration. A server at its physical cap
 **Active paid subscribers** shows one row per Nostr account with an active purchase, its `npub`, total active paid storage, and time to its next paid expiry
 along with that timestamp in UTC. To give additional storage without payment, add a **Complimentary grant**. It stays active until an administrator removes it.
 When a grant or purchase ends, the allowance changes immediately and existing protection dates are honored. Standard storage continues to use `storage.rules`.
+Authenticated uploads default to protected storage when they fit the account's protected allowance. An explicit `standard` retention request remains standard.
+On the first startup after the protected-upload backfill is installed with storage plans enabled, Blossom protects eligible existing standard uploads newest
+first. Files that do not fit are skipped and the remaining allocation can be used by older files. Existing protected dates are never shortened, and the backfill
+is recorded so it does not run again.
 
 Configure `storagePlans.lnbits.url` and `invoiceKey` for a dedicated LNbits wallet. LNbits converts USD to sats when it creates a 15-minute invoice. It needs a
 Lightning funding source and USD exchange-rate support. Checkout activates on server-confirmed settlement. The server periodically reconciles recent orders and
@@ -119,3 +123,69 @@ cannot start as a production server. Production verifies only production transac
 4. If sales need to stop, turn off the sales toggle and preserve the database and notification URL. Keep the upgraded server online to honor paid receipts. If
    notifications were missed, recover their signed payloads from Apple's notification history and replay them through the configured endpoint.
    [Apple notification delivery and recovery](https://developer.apple.com/documentation/appstoreservernotifications/responding-to-app-store-server-notifications).
+
+## Taskify auto-renewable subscriptions
+
+The App Store products for `solife.me.Taskify.Native` share one subscription group. These suffixes follow `solife.me.Taskify.Native.blossom.storage.`.
+
+| Product suffix    | Billing period |          Bytes | Blossom plan ID                        |
+| ----------------- | -------------- | -------------: | -------------------------------------- |
+| `standard.yearly` | Year           |  1,000,000,000 | `7ed795c3-c10a-44fc-9e35-2011b45b7a65` |
+| `plus.yearly`     | Year           |  5,000,000,000 | `f9c6d33e-a5aa-4f45-9d2c-099945ef9520` |
+| `pro.monthly`     | Month          | 10,000,000,000 | `2710c881-a736-4c3f-8ff9-c70564c024fc` |
+| `pro.yearly`      | Year           | 10,000,000,000 | `2710c881-a736-4c3f-8ff9-c70564c024fc` |
+| `25gb.monthly`    | Month          | 25,000,000,000 | `bfbd2328-5b22-4e47-a441-a3c71e5e3bf9` |
+| `25gb.yearly`     | Year           | 25,000,000,000 | `bfbd2328-5b22-4e47-a441-a3c71e5e3bf9` |
+
+Blossom checks the plan ID and exact byte amount before advertising or preparing a sale. Existing renewals and restores use the product's fixed mapping even if
+an operator edits the plan. GET `/api/storage/v1` advertises `billingPeriod` for subscriptions and `durationSeconds` for the existing 500 MB pilot.
+`appleSubscription` shows the current verified product, state, and cutoff. `willAutoRenew` is null until Blossom receives a verified renewal setting. When sales
+are paused, `appleOffers` is empty and the subscription status remains available.
+
+A verified period adds one recurring allowance to the account's Lightning and pilot capacity. An effective tier change replaces that recurring allowance.
+Cancellation switches off auto-renewal and preserves the paid period. Verified grace time extends the cutoff, while billing retry without grace grants no
+recurring capacity. Changes to capacity preserve attachment protection dates already issued.
+
+### StartOS subscription configuration
+
+1. Keep the sandbox pilot on its existing separate Blossom installation and database. Leave its current pilot plan ID and byte amount in place. For production
+   subscriptions without the pilot, leave the pilot plan ID blank and its byte amount at zero. Enable storage plans and leave new sales paused during setup.
+2. In **Actions → Configure Blossom Server → Storage**, set **Taskify App Store App ID**, **Taskify App Store Subscription Group ID**, **App Store Server API
+   Issuer ID**, and **App Store Server API Key ID**. Use the app's numeric Apple ID, the numeric ID of the group containing all six products, and the
+   credentials for an In-App Purchase API key. For YAML installations use the `storagePlans.apple.subscriptions` settings in
+   [config.example.yml](../config.example.yml).
+3. Store the matching `.p8` private key in the Blossom service volume at `start9/taskify-app-store-key.p8` so the container can read
+   `/data/start9/taskify-app-store-key.p8`. Restrict access to the service and authorized operators. Register `/api/storage/apple/notifications` with App Store
+   Connect for hosts reachable by Apple. A private Sandbox test can use outbound reconciliation after initial activation. Allow outbound access to Apple's OCSP
+   responder and the App Store Server API for the configured environment.
+4. Verify plan IDs and exact capacities in Blossom Admin, the six products and group in App Store Connect, and an actual renewal in sandbox while Taskify is
+   closed. Confirm that cancellation, grace, and expiry match the Apple subscription status, then verify recovery with sales paused. Set the sales toggle only
+   as a separate rollout step.
+
+Blossom polls signed notification history every five minutes, including when sales are paused. Each completed history window persists its checkpoint.
+Overlapping reads recover delayed results and reuse the signed-notification processor. Apple retains notification history for 180 days in production and 30 days
+in sandbox. Check reconciliation logs after configuring the API key.
+[Apple notification history](https://developer.apple.com/documentation/appstoreserverapi/get-notification-history).
+
+### Test renewals on a private Sandbox host
+
+1. Configure the separate Blossom instance for **Taskify App Store Sandbox**, with the Sandbox subscription group and App Store Server API key. Keep the Blossom
+   origin private and reachable by the test device over trusted HTTPS. For a development build of Taskify, set its Sandbox origin through
+   `TASKIFY_BLOSSOM_SANDBOX_ORIGIN` or the build's `TaskifyBlossomSandboxOrigin` setting. Use Apple's App Store sandbox for the purchase and leave the public
+   Sandbox V2 URL unset for this test.
+2. Temporarily enable new sales on the Sandbox instance and complete one subscription purchase in Taskify. Confirm that the NIP-98-authenticated
+   `GET /api/storage/v1` shows `appleSubscription`. Initial activation binds the original transaction to the test Nostr identity. Record the product and
+   `expiresAt`.
+3. Pause sales and close Taskify. When Apple renews the Sandbox purchase, leave the app closed and query the storage summary with a separate NIP-98 client using
+   the same test identity. Confirm that the cutoff moves to the signed period end and `appleOffers` remains empty. A single Sandbox subscription is normally
+   polled about once a minute. You can also change the tier or cancel from Apple's subscription management and check that only the current tier adds recurring
+   capacity and that cancellation preserves the paid cutoff.
+4. To check outage behavior, temporarily block outbound access to the Sandbox App Store Server API on the test instance. Confirm that the last verified cutoff
+   still applies and that recurring access ends when that cutoff passes. Restore outbound access and verify that a newer signed status is applied. Lightning and
+   pilot time and existing attachment protection dates are independent of this test.
+
+The outbound lookup uses only original transaction IDs already bound in Blossom. It checks the configured group and verifies both signed payloads before
+updating a subscription. Checks run serially in batches of up to five for Sandbox and ten for production. Production checks each due subscription at most once
+every five minutes. Failed lookups are retried separately, and HTTP 429 stops the batch and backs off subsequent rounds. Status polling runs alongside the V2
+handler and notification-history reconciliation, including while sales are paused.
+[Apple subscription status API](https://developer.apple.com/documentation/appstoreserverapi/get-all-subscription-statuses).

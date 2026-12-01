@@ -325,7 +325,7 @@ export async function checkCheckoutCapacity(db: Client, pubkey: string, planId: 
   if (serverLimit !== undefined && await storedBytes(db) >= serverLimit) {
     // Renewing active time for this capacity does not grant more bytes.
     const current = await db.execute({
-      sql: `SELECT paid_through FROM quota_paid_capacity WHERE pubkey = ? AND plan_id = ? AND bytes = ?
+      sql: `SELECT paid_through FROM quota_prepaid_capacity WHERE pubkey = ? AND plan_id = ? AND bytes = ?
         ORDER BY legacy_order_id IS NOT NULL, paid_through DESC LIMIT 1`,
       args: [pubkey, planId, bytes],
     });

@@ -1,18 +1,16 @@
-import { Environment, SignedDataVerifier, VerificationException, VerificationStatus } from "@apple/app-store-server-library";
-import type { JWSTransactionDecodedPayload, ResponseBodyV2DecodedPayload } from "@apple/app-store-server-library";
+import { AppStoreServerAPIClient, Environment, SignedDataVerifier, VerificationException, VerificationStatus } from "@apple/app-store-server-library";
+import type { JWSRenewalInfoDecodedPayload, JWSTransactionDecodedPayload, ResponseBodyV2DecodedPayload } from "@apple/app-store-server-library";
 import { Buffer } from "node:buffer";
+import { createPrivateKey } from "node:crypto";
 import type { Config } from "../config/schema.ts";
+import { TASKIFY_BUNDLE_ID } from "./catalog.ts";
 
 export type AppleConfig = NonNullable<Config["storagePlans"]["apple"]>;
-
-export const TASKIFY_BUNDLE_ID = "solife.me.Taskify.Native";
-export const STORAGE_PRODUCT_ID = "solife.me.Taskify.Native.blossom.storage.30days";
-export const STORAGE_DURATION_SECONDS = 2_592_000;
-export const APPLE_TRANSACTION_ID_RE = /^[0-9]{1,64}$/;
 
 export interface AppleVerifier {
   verifyAndDecodeTransaction(jws: string): Promise<JWSTransactionDecodedPayload>;
   verifyAndDecodeNotification(jws: string): Promise<ResponseBodyV2DecodedPayload>;
+  verifyAndDecodeRenewalInfo(jws: string): Promise<JWSRenewalInfoDecodedPayload>;
 }
 
 export async function createAppleVerifier(config: AppleConfig): Promise<AppleVerifier> {
@@ -24,4 +22,16 @@ export async function createAppleVerifier(config: AppleConfig): Promise<AppleVer
 
 export function isTemporaryVerificationFailure(error: unknown): boolean {
   return error instanceof VerificationException && error.status === VerificationStatus.RETRYABLE_VERIFICATION_FAILURE;
+}
+
+export async function createAppleAPI(config: AppleConfig) {
+  const subscriptions = config.subscriptions;
+  if (!subscriptions) return;
+  const key = await Deno.readTextFile(subscriptions.privateKeyPath);
+  const parsedKey = createPrivateKey(key);
+  if (parsedKey.asymmetricKeyType !== "ec" || parsedKey.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
+    throw new Error("The App Store Server API key must be a P-256 private key");
+  }
+  const environment = config.environment === "Production" ? Environment.PRODUCTION : Environment.SANDBOX;
+  return new AppStoreServerAPIClient(key, subscriptions.keyId, subscriptions.issuerId, TASKIFY_BUNDLE_ID, environment);
 }

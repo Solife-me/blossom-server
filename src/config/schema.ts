@@ -666,9 +666,17 @@ const StoragePlansSchema = z.object({
   apple: z.object({
     environment: z.enum(["Production", "Sandbox"]).default("Production"),
     appAppleId: z.number().int().positive(),
-    planId: z.string().regex(/^(?:legacy-[1-9][0-9]{0,15}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/),
-    bytes: z.number().int().positive(),
+    planId: z.string().regex(/^(?:legacy-[1-9][0-9]{0,15}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/).optional(),
+    bytes: z.number().int().positive().optional(),
     salesEnabled: z.boolean().default(false),
+    subscriptions: z.object({
+      groupId: z.string().regex(/^[0-9]{1,32}$/),
+      issuerId: z.uuid(),
+      keyId: z.string().regex(/^[A-Z0-9]{10}$/),
+      privateKeyPath: z.string().min(1),
+    }).optional(),
+  }).refine((apple) => (apple.planId !== undefined) === (apple.bytes !== undefined) && !!(apple.planId || apple.subscriptions), {
+    message: "Configure a pilot plan ID and bytes, subscriptions, or both",
   }).optional(),
   lnbits: z.object({
     url: z.url({ protocol: /^https?$/ }),

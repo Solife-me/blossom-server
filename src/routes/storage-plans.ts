@@ -9,8 +9,16 @@ import type { NostrEvent } from "nostr-tools";
 import { validateEvent, verifyEvent } from "nostr-tools/pure";
 import { z } from "zod";
 import type { AppleVerifier } from "../apple/verification.ts";
-import { APPLE_TRANSACTION_ID_RE, isTemporaryVerificationFailure, STORAGE_PRODUCT_ID, TASKIFY_BUNDLE_ID } from "../apple/verification.ts";
+import { appleAccountToken, appleEnvironment, appleTimestamp, appleTransactionId, STORAGE_PRODUCT_ID, TASKIFY_BUNDLE_ID } from "../apple/catalog.ts";
+import { isTemporaryVerificationFailure } from "../apple/verification.ts";
 import { activateApplePurchase, appleOffers, prepareAppleCheckout } from "../quota/apple-purchases.ts";
+import {
+  parseSubscriptionPeriod,
+  prepareSubscriptionCheckout,
+  recordSubscriptionPeriod,
+  subscriptionOffers,
+  subscriptionStatus,
+} from "../quota/apple-subscriptions.ts";
 import type { Config } from "../config/schema.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { byteCapGuard } from "../utils/streams.ts";
@@ -37,16 +45,16 @@ const appleCheckoutBody = z.object({ productId: z.string() });
 const appleActivationBody = z.object({ signedTransaction: z.string().min(1) });
 const applePurchase = z.object({
   bundleId: z.literal(TASKIFY_BUNDLE_ID),
-  environment: z.enum(["Production", "Sandbox"]),
+  environment: appleEnvironment,
   productId: z.literal(STORAGE_PRODUCT_ID),
   type: z.literal(Type.NON_RENEWING_SUBSCRIPTION),
   inAppOwnershipType: z.literal(InAppOwnershipType.PURCHASED),
   transactionReason: z.literal(TransactionReason.PURCHASE).optional(),
   quantity: z.literal(1).optional(),
-  transactionId: z.string().regex(APPLE_TRANSACTION_ID_RE),
-  appAccountToken: z.uuid().transform((token) => token.toLowerCase()),
-  purchaseDate: z.number().int().positive(),
-  revocationDate: z.number().int().positive().optional(),
+  transactionId: appleTransactionId,
+  appAccountToken: appleAccountToken,
+  purchaseDate: appleTimestamp,
+  revocationDate: appleTimestamp.optional(),
 });
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
@@ -128,7 +136,7 @@ export function buildStoragePlansRouter(db: Client, config: Config, appleVerifie
     return ctx.json({
       ...usage,
       checkoutVersion: 2,
-      ...(apple && appleVerifier ? { appleOffers: await appleOffers(db, apple) } : {}),
+      ...(apple && appleVerifier ? { appleOffers: [...await appleOffers(db, apple), ...await subscriptionOffers(db, apple)] } : {}),
       offers: config.storagePlans.lnbits ? await listOffers(db) : [],
       standardRules: config.storage.rules.map(({ type, expiration }) => ({ type, expiration })),
     });
@@ -142,22 +150,32 @@ export function buildStoragePlansRouter(db: Client, config: Config, appleVerifie
     } catch {
       return ctx.json({ code: "checkout_unavailable" }, 400);
     }
-    const checkout = await prepareAppleCheckout(db, apple, ctx.var.account, productId, serverStorageLimit(config));
+    const prepare = productId === STORAGE_PRODUCT_ID ? prepareAppleCheckout : prepareSubscriptionCheckout;
+    const checkout = await prepare(db, apple, ctx.var.account, productId, serverStorageLimit(config));
     return checkout ? ctx.json(checkout) : ctx.json({ code: "checkout_unavailable" }, 503);
   });
 
   app.post("/apple/transactions", async (ctx) => {
     if (!apple || !appleVerifier) return ctx.json({ code: "checkout_unavailable" }, 503);
-    let purchase: z.infer<typeof applePurchase>;
+    let activate;
     try {
       const { signedTransaction } = appleActivationBody.parse(JSON.parse(textDecoder.decode(ctx.var.bodyBytes)));
-      purchase = applePurchase.parse(await appleVerifier.verifyAndDecodeTransaction(signedTransaction));
-      if (purchase.environment !== apple.environment) return ctx.json({ code: "invalid_transaction" }, 400);
+      const verified = await appleVerifier.verifyAndDecodeTransaction(signedTransaction);
+      if (verified.environment !== apple.environment) return ctx.json({ code: "invalid_transaction" }, 400);
+      if (verified.productId === STORAGE_PRODUCT_ID) {
+        const purchase = applePurchase.parse(verified);
+        activate = () => activateApplePurchase(db, ctx.var.account, purchase);
+      } else {
+        const period = parseSubscriptionPeriod(verified, apple);
+        const status = subscriptionStatus(period);
+        activate = () => recordSubscriptionPeriod(db, period, status, { source: "client", account: ctx.var.account });
+      }
     } catch (err) {
       if (isTemporaryVerificationFailure(err)) return ctx.json({ code: "verification_unavailable" }, 503);
       return ctx.json({ code: "invalid_transaction" }, 400);
     }
-    const activation = await activateApplePurchase(db, ctx.var.account, purchase);
+    const activation = await activate();
+    if (!activation) return ctx.json({ code: "invalid_transaction" }, 400);
     if ("code" in activation) return ctx.json({ code: activation.code }, activation.code === "invalid_transaction" ? 400 : 409);
     return ctx.json(activation);
   });

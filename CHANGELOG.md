@@ -1,6 +1,17 @@
 # blossom-server
 
-## Unreleased
+## 6.5.0:11 - 2026-11-30
+
+### Minor Changes
+
+- Add Taskify App Store auto-renewable storage subscriptions, with signed renewals, subscription status and grace periods, and recovery of missed notifications.
+- Poll Apple subscription status for known subscriptions, so renewals can be reconciled behind a private Sandbox endpoint.
+
+### Patch Changes
+
+- Protect authenticated uploads that fit the account's protected allocation by default when the client omits a retention preference.
+- Apply a one-time newest-first backfill that protects eligible existing uploads within each account's protected allocation.
+- Allow StartOS settings to be saved with optional Taskify App Store fields left blank.
 
 ## 6.5.0:8 - 2026-11-29
 

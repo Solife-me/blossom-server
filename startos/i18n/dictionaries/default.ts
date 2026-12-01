@@ -137,6 +137,15 @@ const dict = {
   'Use only on a separate test installation with its own storage and database.': 133,
   'Enable storage plans and enter a plan ID and byte amount to configure Taskify App Store purchases.': 134,
   'Enter the Taskify App Store App ID before enabling Apple sales or sandbox mode.': 135,
+  'Taskify App Store Subscription Group ID': 136,
+  'Enter the numeric group ID from App Store Connect. Leave blank to keep recurring subscriptions unconfigured.': 137,
+  'App Store Server API Issuer ID': 138,
+  'Issuer UUID for the server-side In-App Purchase API key.': 139,
+  'App Store Server API Key ID': 140,
+  'Key ID for the private key file at /data/start9/taskify-app-store-key.p8.': 141,
+  'Enable storage plans and enter the Taskify app ID and either a pilot plan or a subscription group.': 142,
+  'Enter both the Taskify pilot plan ID and its byte amount.': 143,
+  'Enter a valid subscription group ID, issuer UUID, and App Store Server API key ID.': 144,
 } as const
 
 export type I18nKey = keyof typeof dict
