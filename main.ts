@@ -129,6 +129,7 @@ if (pruneEnabled) {
         config.storage.removeWhenNoOwners,
         config.prune.batchSize,
         pruneState,
+        config.storagePlans.enabled ? config.storagePlans.freeProtectedBytes : undefined,
       );
       if (result.deleted > 0 || result.errors > 0) {
         console.log(

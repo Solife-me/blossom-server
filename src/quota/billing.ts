@@ -1,7 +1,7 @@
 import type { Client, Row } from "@libsql/client";
 import { z } from "zod";
 import type { Config } from "../config/schema.ts";
-import { nowSeconds, StoragePolicyError, storedBytes, YEAR } from "./storage.ts";
+import { nowSeconds, StoragePolicyError, storedBytes, withBlobMutation, YEAR } from "./storage.ts";
 
 export const OFFER_INTERVALS = ["month", "year"] as const;
 export type OfferInterval = typeof OFFER_INTERVALS[number];
@@ -340,9 +340,10 @@ export async function refreshOrder(db: Client, config: LNbitsConfig, order: Stor
   const confirmedAt = nowSeconds();
   // Both statements run in one write transaction. A repeated check sees a settled
   // order and leaves the entitlement and the order's original result intact.
-  const [, result] = await db.batch([
-    {
-      sql: `INSERT INTO quota_prepaid_storage (pubkey, plan_id, bytes, plan_name, paid_through, carried_order_id)
+  const [, result] = await withBlobMutation(db, () =>
+    db.batch([
+      {
+        sql: `INSERT INTO quota_prepaid_storage (pubkey, plan_id, bytes, plan_name, paid_through, carried_order_id)
         SELECT pending.pubkey, pending.plan_id, pending.bytes, pending.plan_name,
           MAX(?, COALESCE(legacy.paid_through, 0)) + pending.duration_seconds, legacy.id
         FROM quota_orders AS pending
@@ -357,10 +358,10 @@ export async function refreshOrder(db: Client, config: LNbitsConfig, order: Stor
           paid_through = MAX(quota_prepaid_storage.paid_through, ?) +
             (SELECT duration_seconds FROM quota_orders WHERE payment_hash = ?),
           plan_name = excluded.plan_name`,
-      args: [confirmedAt, order.paymentHash, confirmedAt, order.paymentHash],
-    },
-    {
-      sql: `UPDATE quota_orders AS o
+        args: [confirmedAt, order.paymentHash, confirmedAt, order.paymentHash],
+      },
+      {
+        sql: `UPDATE quota_orders AS o
         SET paid_through = CASE
           WHEN o.quantity IS NULL THEN COALESCE(o.paid_through, ? + o.duration_seconds)
           ELSE COALESCE(o.paid_through, (
@@ -369,9 +370,9 @@ export async function refreshOrder(db: Client, config: LNbitsConfig, order: Stor
           ))
         END
         WHERE o.payment_hash = ? RETURNING paid_through`,
-      args: [confirmedAt, order.paymentHash],
-    },
-  ], "write");
+        args: [confirmedAt, order.paymentHash],
+      },
+    ], "write"));
   return { ...order, paidThrough: Number(result.rows[0].paid_through) };
 }
 

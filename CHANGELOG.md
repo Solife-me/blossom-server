@@ -10,6 +10,7 @@
 - Configure multiple named paid storage plans and view active subscribers’ Nostr public keys in Blossom Admin.
 - Buy multiple months or years of paid storage in one Lightning checkout, carry unused plan time into renewals, and view expiration in the storage API and
   Blossom Admin.
+- Automatically continue protection for previously protected uploads that fit in a renewed paid storage allowance.
 
 ### Patch Changes
 

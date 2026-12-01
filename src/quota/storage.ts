@@ -59,13 +59,43 @@ interface Allowance {
   paidPlans: { planId: string; planName: string; bytes: number; paidThrough: number; legacyOrderId: string | null }[];
 }
 
-async function allowance(db: Client, pubkey: string, now: number, includePlanHistory = false): Promise<Allowance> {
+// Count fixed protection promises first, then cover previously protected files in upload order.
+// Each paid date covers only the capacity still available through that date.
+function paidProtection(scope: string): string {
+  return `WITH params(now, free_bytes) AS (VALUES (?, ?)),
+    paid_limits AS (
+      SELECT p.pubkey, p.paid_through,
+        params.free_bytes + COALESCE(g.bytes, 0)
+          + SUM(p.bytes) OVER (PARTITION BY p.pubkey ORDER BY p.paid_through DESC) AS limit_bytes
+      FROM quota_paid_capacity p LEFT JOIN quota_grants g ON g.pubkey = p.pubkey, params
+      WHERE p.paid_through > params.now AND ${scope}
+    ),
+    protection_usage AS (
+      SELECT o.pubkey, o.blob,
+        SUM(b.size) OVER (PARTITION BY o.pubkey
+          ORDER BY (o.protected_until > params.now) DESC, b.uploaded, o.blob) AS used_bytes
+      FROM owners o JOIN blobs b ON b.sha256 = o.blob, params
+      WHERE o.protected_until IS NOT NULL AND o.pubkey IN (SELECT pubkey FROM paid_limits)
+    ),
+    paid_protection AS (
+      SELECT u.pubkey, u.blob, MAX(p.paid_through) AS paid_until
+      FROM protection_usage u JOIN paid_limits p ON p.pubkey = u.pubkey AND p.limit_bytes >= u.used_bytes
+      GROUP BY u.pubkey, u.blob
+    )`;
+}
+
+const ACCOUNT_PROTECTION = paidProtection("p.pubkey = ?");
+const EFFECTIVE_PROTECTION = "MAX(COALESCE(o.protected_until, 0), COALESCE(p.paid_until, 0))";
+
+async function allowance(db: Client, pubkey: string, now: number, freeBytes: number, includePlanHistory = false): Promise<Allowance> {
   const [usage, grants, orders] = await db.batch([
     {
-      sql: `SELECT COALESCE(SUM(b.size), 0) AS total_used,
-        COALESCE(SUM(CASE WHEN o.protected_until > ? THEN b.size ELSE 0 END), 0) AS protected_used
-        FROM owners o JOIN blobs b ON b.sha256 = o.blob WHERE o.pubkey = ?`,
-      args: [now, pubkey],
+      sql: `${ACCOUNT_PROTECTION}
+        SELECT COALESCE(SUM(b.size), 0) AS total_used,
+          COALESCE(SUM(CASE WHEN ${EFFECTIVE_PROTECTION} > ? THEN b.size ELSE 0 END), 0) AS protected_used
+        FROM owners o JOIN blobs b ON b.sha256 = o.blob
+        LEFT JOIN paid_protection p ON p.pubkey = o.pubkey AND p.blob = o.blob WHERE o.pubkey = ?`,
+      args: [now, freeBytes, pubkey, now, pubkey],
     },
     { sql: "SELECT bytes FROM quota_grants WHERE pubkey = ?", args: [pubkey] },
     {
@@ -104,7 +134,7 @@ export async function storedBytes(db: Client): Promise<number> {
 }
 
 export async function storageUsage(db: Client, config: Config, pubkey: string, now = nowSeconds()) {
-  const current = await allowance(db, pubkey, now, true);
+  const current = await allowance(db, pubkey, now, config.storagePlans.freeProtectedBytes, true);
   const extra = current.paid.reduce((sum, grant) => sum + grant.bytes, current.permanentExtra);
   return {
     protected: { usedBytes: current.protectedUsed, limitBytes: config.storagePlans.freeProtectedBytes + extra },
@@ -128,20 +158,30 @@ function protectionDate(config: Config, current: Allowance, requiredBytes: numbe
   }
 }
 
-async function ownership(db: Client, pubkey: string, hash: string) {
+async function ownership(db: Client, pubkey: string, hash: string, now: number, freeBytes: number) {
   const result = await db.execute({
-    sql: "SELECT b.size, o.protected_until FROM owners o JOIN blobs b ON b.sha256 = o.blob WHERE o.pubkey = ? AND o.blob = ?",
-    args: [pubkey, hash],
+    sql: `${ACCOUNT_PROTECTION}
+      SELECT b.size, ${EFFECTIVE_PROTECTION} AS effective_until
+      FROM owners o JOIN blobs b ON b.sha256 = o.blob
+      LEFT JOIN paid_protection p ON p.pubkey = o.pubkey AND p.blob = o.blob WHERE o.pubkey = ? AND o.blob = ?`,
+    args: [now, freeBytes, pubkey, pubkey, hash],
   });
   return result.rows[0];
 }
 
-export async function hasActiveProtection(db: Client, hash: string, now: number): Promise<boolean> {
+const BLOB_PROTECTION = paidProtection("p.pubkey IN (SELECT pubkey FROM owners WHERE blob = ? AND protected_until IS NOT NULL)");
+
+export async function hasActiveProtection(db: Client, hash: string, now: number, freeBytes?: number): Promise<boolean> {
   const result = await db.execute({
     sql: "SELECT 1 FROM owners WHERE blob = ? AND protected_until > ? LIMIT 1",
     args: [hash, now],
   });
-  return result.rows.length > 0;
+  if (result.rows.length || freeBytes === undefined) return result.rows.length > 0;
+  const paid = await db.execute({
+    sql: `${BLOB_PROTECTION} SELECT 1 FROM paid_protection WHERE blob = ? LIMIT 1`,
+    args: [now, freeBytes, hash, hash],
+  });
+  return paid.rows.length > 0;
 }
 
 export interface Retention {
@@ -160,16 +200,17 @@ export async function checkUploadQuota(
   size: number,
   existing: Pick<BlobRecord, "sha256" | "size"> | null,
   mode: RetentionMode,
-): Promise<Retention> {
+): Promise<Retention & { newProtection?: number }> {
   const limit = serverStorageLimit(config);
   if (limit !== undefined && !existing && size > limit - await storedBytes(db)) throw new StoragePolicyError("server_capacity");
   if (!config.storagePlans.enabled) return retention();
 
   const now = nowSeconds();
-  const owner = existing && await ownership(db, pubkey, existing.sha256);
-  if (owner && Number(owner.protected_until) > now) return retention(Number(owner.protected_until));
+  const freeBytes = config.storagePlans.freeProtectedBytes;
+  const owner = existing && await ownership(db, pubkey, existing.sha256, now, freeBytes);
+  if (owner && Number(owner.effective_until) > now) return retention(Number(owner.effective_until));
   if (owner && mode === "standard") return retention();
-  const account = await allowance(db, pubkey, now);
+  const account = await allowance(db, pubkey, now, freeBytes);
   if (!owner) {
     const totalLimit = account.paid.reduce((sum, grant) => sum + grant.bytes, config.storagePlans.freeTotalBytes + account.permanentExtra);
     if (account.totalUsed + (existing?.size ?? size) > totalLimit) throw new StoragePolicyError("quota_exceeded");
@@ -178,25 +219,23 @@ export async function checkUploadQuota(
 
   const date = protectionDate(config, account, account.protectedUsed + (existing?.size ?? size), now);
   if (!date && mode === "protected") throw new StoragePolicyError("protected_quota_exceeded");
-  return retention(date);
+  return { ...retention(date), newProtection: date };
 }
 
 export async function renewProtection(db: Client, config: Config, pubkey: string, hash: string): Promise<Retention | null> {
   return await withBlobMutation(db, async () => {
     const now = nowSeconds();
-    const owner = await ownership(db, pubkey, hash);
+    const freeBytes = config.storagePlans.freeProtectedBytes;
+    const owner = await ownership(db, pubkey, hash, now, freeBytes);
     if (!owner) return null;
-    const previous = Number(owner.protected_until);
-    const active = previous > now;
-    if (previous > now + RENEWAL_WINDOW) return retention(previous);
+    const effective = Number(owner.effective_until);
+    if (effective > now + RENEWAL_WINDOW) return retention(effective);
 
-    const account = await allowance(db, pubkey, now);
-    const date = protectionDate(config, account, account.protectedUsed + (active ? 0 : Number(owner.size)), now);
+    const account = await allowance(db, pubkey, now, freeBytes);
+    const date = protectionDate(config, account, account.protectedUsed + (effective > now ? 0 : Number(owner.size)), now);
     if (!date) throw new StoragePolicyError("protected_quota_exceeded");
-    if (date <= previous) return retention(previous);
-
     await db.execute({ sql: "UPDATE owners SET protected_until = ? WHERE blob = ? AND pubkey = ?", args: [date, hash, pubkey] });
-    return retention(date);
+    return retention(Number((await ownership(db, pubkey, hash, now, freeBytes))?.effective_until ?? date));
   });
 }
 
@@ -231,18 +270,23 @@ export async function saveBlob(
     else await options.discard?.();
 
     try {
-      if (pubkey || !existing) await insertBlob(db, record, owner, decision.protectedUntil ?? undefined);
-      if (existing && decision.protectedUntil) {
+      if (pubkey || !existing) await insertBlob(db, record, owner, decision.newProtection);
+      if (existing && decision.newProtection) {
         await db.execute({
           sql: "UPDATE owners SET protected_until = MAX(COALESCE(protected_until, 0), ?) WHERE blob = ? AND pubkey = ?",
-          args: [decision.protectedUntil, record.sha256, owner],
+          args: [decision.newProtection, record.sha256, owner],
         });
       }
     } catch (err) {
       if (!existing && write) await storage.remove(record.sha256, ext).catch((error) => console.error("Failed to remove unindexed blob:", error));
       throw err;
     }
-    return { blob: record, existed: !!existing, retention: decision };
+    let effective = decision.protectedUntil;
+    if (decision.newProtection) {
+      const current = await ownership(db, owner, record.sha256, nowSeconds(), config.storagePlans.freeProtectedBytes);
+      effective = Number(current?.effective_until ?? decision.newProtection);
+    }
+    return { blob: record, existed: !!existing, retention: retention(effective) };
   });
 }
 
@@ -264,15 +308,17 @@ function configuredInactivity(expiration: string | undefined): number | null {
 }
 
 export async function listStorageBlobs(db: Client, config: Config, pubkey: string, limit: number, cursor?: { uploaded: number; hash: string }) {
+  const now = nowSeconds();
   const result = await db.execute({
-    sql: `SELECT b.sha256, b.size, b.type, b.uploaded, o.protected_until, a.timestamp,
+    sql: `${ACCOUNT_PROTECTION}
+        SELECT b.sha256, b.size, b.type, b.uploaded, ${EFFECTIVE_PROTECTION} AS effective_until, a.timestamp,
         (SELECT GROUP_CONCAT(pubkey) FROM owners AS all_owners WHERE all_owners.blob = b.sha256) AS owner_keys
         FROM owners o JOIN blobs b ON b.sha256 = o.blob LEFT JOIN accessed a ON a.blob = b.sha256
+        LEFT JOIN paid_protection p ON p.pubkey = o.pubkey AND p.blob = o.blob
         WHERE o.pubkey = ? ${cursor ? "AND (b.uploaded < ? OR (b.uploaded = ? AND b.sha256 > ?))" : ""}
         ORDER BY b.uploaded DESC, b.sha256 LIMIT ?`,
-    args: [pubkey, ...(cursor ? [cursor.uploaded, cursor.uploaded, cursor.hash] : []), limit],
+    args: [now, config.storagePlans.freeProtectedBytes, pubkey, pubkey, ...(cursor ? [cursor.uploaded, cursor.uploaded, cursor.hash] : []), limit],
   });
-  const now = nowSeconds();
   return result.rows.map((row) => {
     const type = row.type === null ? null : String(row.type);
     const uploaded = Number(row.uploaded);
@@ -280,7 +326,7 @@ export async function listStorageBlobs(db: Client, config: Config, pubkey: strin
     const rule = config.storage.rules.find((rule) =>
       mimeMatchesRule(type, rule.type) && (!rule.pubkeys?.length || rule.pubkeys.some((key) => ownerKeys.includes(key)))
     );
-    const protectedUntil = Number(row.protected_until);
+    const protectedUntil = Number(row.effective_until);
     return {
       sha256: String(row.sha256),
       size: Number(row.size),

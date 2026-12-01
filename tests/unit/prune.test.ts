@@ -79,6 +79,31 @@ async function blobHashes(db: Client): Promise<string[]> {
   return rs.rows.map((row) => row[0] as string);
 }
 
+Deno.test("pruning counts fixed protection against the paid capacity available through each expiry", async () => {
+  await withDb(async (db) => {
+    await seed(db, 4, 30 * DAY);
+    const now = Math.floor(Date.now() / 1000);
+    await db.execute({
+      sql: "UPDATE owners SET protected_until = CASE WHEN blob = ? THEN ? ELSE ? END WHERE blob != ?",
+      args: [sha(3), now + DAY, now - DAY, sha(2)],
+    });
+    await db.execute({
+      sql: `INSERT INTO quota_prepaid_storage (pubkey, plan_id, bytes, plan_name, paid_through)
+        VALUES (?, 'short', 10, 'Short', ?), (?, 'long', 10, 'Long', ?)`,
+      args: ["f".repeat(64), now + DAY, "f".repeat(64), now + 2 * DAY],
+    });
+
+    const storage = recordingStorage();
+    const rules = [{ type: "*", expiration: "1 week" }];
+    await pruneStorage(db, storage, rules, false, undefined, undefined, 0);
+    assertEquals(await blobHashes(db), [sha(0), sha(3)]);
+
+    await db.execute({ sql: "UPDATE quota_prepaid_storage SET paid_through = ? WHERE plan_id = 'short'", args: [now - 1] });
+    await pruneStorage(db, storage, rules, false, undefined, undefined, 0);
+    assertEquals(await blobHashes(db), [sha(3)]);
+  });
+});
+
 Deno.test("getBlobsForPrune returns nothing when nothing has expired", async () => {
   await withDb(async (db) => {
     await seed(db, 50, HOUR);
