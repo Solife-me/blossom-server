@@ -106,16 +106,33 @@ outbound access to Apple's OCSP responder. Signed-data verification requires no 
 operations or notification history on the operator side. [Apple PKI](https://www.apple.com/certificateauthority/) and
 [App Store Server Notifications](https://developer.apple.com/documentation/appstoreservernotifications).
 
-Use **Taskify App Store Sandbox** only on a dedicated test installation with a separate hostname, database, and blob volume. Set that instance's URL in the App
-Store Connect sandbox notification configuration and use it in the test client. The database is bound to its configured Apple environment and a sandbox database
-cannot start as a production server. Production verifies only production transactions.
+### Run the sandbox alongside production in StartOS
+
+1. Under **Actions → Configure Blossom Server → Storage**, configure the Taskify App Store app ID and product settings. **Enable New Taskify App Store Sales**
+   controls sales on the primary instance.
+2. Turn on **Enable Taskify App Store Sandbox Server** and enter a separate HTTPS origin in **Taskify App Store Sandbox URL**, such as
+   `https://blossom-sandbox.example.com`. Route that hostname through StartOS or your reverse proxy to the **Taskify Sandbox** API interface (internal port
+   3001), forwarding `X-Forwarded-Proto: https`. Keep the existing production origin routed to the primary API. The sandbox uses the same Apple product
+   configuration and automatically seeds its plan catalog.
+3. Set `https://blossom-sandbox.example.com/api/storage/apple/notifications` as the **Sandbox Server URL** for V2 notifications in App Store Connect. Keep a
+   dedicated Production Server URL there. Set `TASKIFY_BLOSSOM_TESTFLIGHT_ORIGIN` in the Taskify archive used for TestFlight or App Review to the sandbox
+   origin. The origin must be reachable by review devices over trusted HTTPS.
+   [App Store Connect notification URLs](https://developer.apple.com/help/app-store-connect/configure-in-app-purchase-settings/enter-server-urls-for-app-store-server-notifications).
+4. Turn off **Enable Taskify App Store Sandbox Server** after review, or leave it running for future tests. Its dedicated SQLite database and blobs are cleared
+   when you disable it or after 30 days of retention. Re-enabling or reaching the retention cutoff starts a clean test environment. Use a fresh sandbox purchase
+   after a reset. The sandbox stores up to 1 GB of blobs, accepts uploads up to 100 MiB, and uses one upload worker. Service backups contain the production
+   volume only.
+
+An existing standalone test installation can keep **Legacy Standalone App Store Sandbox** enabled to continue using its original test database. YAML
+installations can run a dedicated test process with `storagePlans.apple.environment: Sandbox` and separate database and blob paths. Each database remains bound
+to its Apple environment.
 
 ### Rollout
 
 1. Back up the StartOS service volume, including its SQLite database, and verify the upgrade on a copy. The migration preserves existing paid-through dates,
    pending LNbits invoices, and complimentary grants. Refunds affect future capacity calculations while the server honors protection timestamps it already
    issued to individual attachments.
-2. Smoke-test the packaged service using the dedicated sandbox instance. Run a purchase, restore it with the same Nostr identity, check wrong-account rejection,
+2. Smoke-test the packaged service using the Taskify Sandbox interface. Run a purchase, restore it with the same Nostr identity, check wrong-account rejection,
    and deliver a V2 test notification. Confirm Apple's refund and reversal delivery and verify both the storage summary and existing attachment protection
    dates. Confirm the instance can reach Apple's OCSP responder.
 3. Configure production with sales paused, register the production V2 URL, verify delivery, and check the existing Lightning storage summary and invoices.
@@ -148,8 +165,8 @@ recurring capacity. Changes to capacity preserve attachment protection dates alr
 
 ### StartOS subscription configuration
 
-1. Keep the sandbox pilot on its existing separate Blossom installation and database. Leave its current pilot plan ID and byte amount in place. For production
-   subscriptions without the pilot, leave the pilot plan ID blank and its byte amount at zero. Enable storage plans and leave new sales paused during setup.
+1. To offer subscriptions without the pilot, leave the pilot plan ID blank and its byte amount at zero. Enable storage plans and leave new production sales
+   paused during setup.
 2. In **Actions → Configure Blossom Server → Storage**, set **Taskify App Store App ID**, **Taskify App Store Subscription Group ID**, **App Store Server API
    Issuer ID**, and **App Store Server API Key ID**. Use the app's numeric Apple ID, the numeric ID of the group containing all six products, and the
    credentials for an In-App Purchase API key. For YAML installations use the `storagePlans.apple.subscriptions` settings in
@@ -169,8 +186,8 @@ in sandbox. Check reconciliation logs after configuring the API key.
 
 ### Test renewals on a private Sandbox host
 
-1. Configure the separate Blossom instance for **Taskify App Store Sandbox**, with the Sandbox subscription group and App Store Server API key. Keep the Blossom
-   origin private and reachable by the test device over trusted HTTPS. For a development build of Taskify, set its Sandbox origin through
+1. Configure a standalone Blossom instance with **Legacy Standalone App Store Sandbox**, the subscription group, and the App Store Server API key. Keep the
+   Blossom origin private and reachable by the test device over trusted HTTPS. For a development build of Taskify, set its Sandbox origin through
    `TASKIFY_BLOSSOM_SANDBOX_ORIGIN` or the build's `TaskifyBlossomSandboxOrigin` setting. Use Apple's App Store sandbox for the purchase and leave the public
    Sandbox V2 URL unset for this test.
 2. Temporarily enable new sales on the Sandbox instance and complete one subscription purchase in Taskify. Confirm that the NIP-98-authenticated

@@ -1,3 +1,4 @@
+import { appleSandboxPort, parseAppleSandboxOrigin, uiPort } from './utils'
 import type {
   StartOSSettings,
   StartOSStorageRule,
@@ -55,7 +56,7 @@ export function buildBlossomConfig(
   settings: StartOSSettings,
   dashboardGeneratedPassword?: string,
   lnbitsUrl?: string,
-): Record<string, unknown> {
+) {
   const dashboardEnabled = booleanOrDefault(settings.dashboard.enabled, false)
   const dashboardPassword =
     asString(settings.dashboard.password) ||
@@ -77,7 +78,7 @@ export function buildBlossomConfig(
   return {
     publicDomain: asString(settings.network['public-domain']),
     host: '0.0.0.0',
-    port: 3000,
+    port: uiPort,
     database: {
       path: '/data/data/sqlite.db',
     },
@@ -234,5 +235,57 @@ export function buildBlossomConfig(
         positiveIntegerOrDefault(settings.prune['interval-seconds'], 30) * 1000,
       batchSize: positiveIntegerOrDefault(settings.prune['batch-size'], 1000),
     },
+  }
+}
+
+export function buildAppleSandboxConfig(
+  settings: StartOSSettings,
+  primaryConfig: ReturnType<typeof buildBlossomConfig>,
+) {
+  if (!settings.storage['apple-sandbox-enabled']) return
+  const sandboxOrigin = parseAppleSandboxOrigin(
+    settings.storage['apple-sandbox-origin'],
+  )
+  const apple = primaryConfig.storagePlans.apple
+  if (
+    !sandboxOrigin ||
+    sandboxOrigin.hostname === primaryConfig.publicDomain.toLowerCase() ||
+    !apple ||
+    apple.environment !== 'Production'
+  ) {
+    throw new Error(
+      'Taskify Sandbox requires a separate HTTPS origin and a production Apple configuration',
+    )
+  }
+
+  return {
+    publicDomain: sandboxOrigin.host,
+    host: '0.0.0.0',
+    port: appleSandboxPort,
+    database: { path: '/sandbox/state/sqlite.db' },
+    storage: {
+      backend: 'local',
+      local: { dir: '/sandbox/state/blobs' },
+      rules: [],
+      removeWhenNoOwners: true,
+    },
+    storagePlans: {
+      enabled: true,
+      freeProtectedBytes: primaryConfig.storagePlans.freeProtectedBytes,
+      freeTotalBytes: primaryConfig.storagePlans.freeTotalBytes,
+      serverLimitBytes: 1_000_000_000,
+      apple: { ...apple, environment: 'Sandbox', salesEnabled: true },
+    },
+    upload: {
+      enabled: true,
+      requireAuth: true,
+      maxSize: Math.min(primaryConfig.upload.maxSize, 100 * 1024 * 1024),
+      workers: 1,
+      maxJobsPerWorker: 1,
+    },
+    mirror: { enabled: false },
+    media: { enabled: false },
+    landing: { enabled: false },
+    report: { enabled: false },
   }
 }

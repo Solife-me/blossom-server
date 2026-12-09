@@ -1,6 +1,5 @@
-import { buildBlossomConfig, randomPassword } from '../blossom-config'
+import { randomPassword } from '../blossom-config'
 import { credentialsJson } from '../fileModels/credentials.json'
-import { blossomConfigYaml } from '../fileModels/blossom-config.yaml'
 import {
   settingsDefaults,
   settingsShape,
@@ -8,6 +7,7 @@ import {
 } from '../fileModels/settings.yaml'
 import { i18n } from '../i18n'
 import { sdk } from '../sdk'
+import { parseAppleSandboxOrigin } from '../utils'
 
 const { InputSpec, List, Value } = sdk
 
@@ -215,10 +215,26 @@ export const settingsInputSpec = InputSpec.of({
         ),
         default: false,
       }),
-      'apple-sandbox': Value.toggle({
-        name: i18n('Taskify App Store Sandbox'),
+      'apple-sandbox-enabled': Value.toggle({
+        name: i18n('Enable Taskify App Store Sandbox Server'),
         description: i18n(
-          'Use only on a separate test installation with its own storage and database.',
+          'Run test checkout alongside production. Sandbox data is erased every 30 days and when you turn this off.',
+        ),
+        default: false,
+      }),
+      'apple-sandbox-origin': Value.text({
+        name: i18n('Taskify App Store Sandbox URL'),
+        description: i18n(
+          'HTTPS origin for the sandbox API. Route this hostname to the Taskify Sandbox interface.',
+        ),
+        placeholder: 'https://blossom-sandbox.example.com',
+        required: false,
+        default: '',
+      }),
+      'apple-sandbox': Value.toggle({
+        name: i18n('Legacy Standalone App Store Sandbox'),
+        description: i18n(
+          'Keep this enabled on existing standalone sandbox installations to retain access to their test data.',
         ),
         default: false,
       }),
@@ -625,7 +641,32 @@ export const configure = sdk.Action.withInput(
     const subscriptionPartial = !!group || !!issuer || !!key
     const applePurchaseConfigured = !!pilotPlan || !!group
     const appleFeatureEnabled =
-      storage['apple-sales-enabled'] || storage['apple-sandbox']
+      storage['apple-sales-enabled'] ||
+      storage['apple-sandbox'] ||
+      storage['apple-sandbox-enabled']
+
+    if (storage['apple-sandbox-enabled']) {
+      if (storage['apple-sandbox']) {
+        throw new Error(
+          i18n(
+            'The Taskify Sandbox Server requires a production primary instance.',
+          ),
+        )
+      }
+      const sandboxOrigin = parseAppleSandboxOrigin(
+        storage['apple-sandbox-origin'].trim(),
+      )
+      if (
+        !sandboxOrigin ||
+        sandboxOrigin.hostname ===
+          settings.network['public-domain'].trim().toLowerCase()
+      ) {
+        throw new Error(
+          i18n('Enter a separate HTTPS origin for the Taskify Sandbox Server.'),
+        )
+      }
+      storage['apple-sandbox-origin'] = sandboxOrigin.origin
+    }
 
     if (pilotPartial && (!pilotPlan || pilotBytes <= 0)) {
       throw new Error(
@@ -673,15 +714,11 @@ export const configure = sdk.Action.withInput(
       dashboardGeneratedPassword: generatedPassword,
     })
     await settingsYaml.write(effects, settings)
-    await blossomConfigYaml.write(
-      effects,
-      buildBlossomConfig(settings, generatedPassword),
-    )
 
     return {
       version: '1',
       title: i18n('Configuration Saved'),
-      message: i18n('Blossom Server will restart with the updated settings.'),
+      message: i18n('Blossom Server will apply the updated settings.'),
       result: settings.dashboard.enabled
         ? {
             type: 'group',

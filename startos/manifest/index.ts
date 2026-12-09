@@ -12,7 +12,7 @@ export const manifest = setupManifest({
   marketingUrl: 'https://github.com/hzrd149/blossom-server',
   donationUrl: null,
   description: { short, long },
-  volumes: ['main'],
+  volumes: ['main', 'apple-sandbox'],
   images: {
     main: {
       source: {

@@ -19,6 +19,7 @@ import type { IBlobStorage } from "./src/storage/interface.ts";
 import { LocalStorage } from "./src/storage/local.ts";
 import { S3Storage } from "./src/storage/s3.ts";
 import { initPool } from "./src/workers/pool.ts";
+import { checkStartOSSandboxConfig, prepareSandboxState, scheduleSandboxReset, seedSandboxApplePlans } from "./src/apple/sandbox.ts";
 import { startAppleReconciliation } from "./src/apple/reconciliation.ts";
 import { createAppleAPI, createAppleVerifier } from "./src/apple/verification.ts";
 import { buildApp } from "./src/server.ts";
@@ -54,6 +55,12 @@ if (!runtime.ok) {
 
 const configPath = Deno.args[0] ?? "config.yml";
 const config = await loadConfig(configPath);
+const isStartOSSandbox = Deno.args[1] === "--apple-sandbox";
+let sandboxExpiresAt: number | undefined;
+if (isStartOSSandbox) {
+  checkStartOSSandboxConfig(config);
+  sandboxExpiresAt = await prepareSandboxState();
+}
 
 // Config schema resolves deprecated databasePath into config.database automatically.
 const dbConfig: DbConfig = config.database;
@@ -68,7 +75,7 @@ console.log(`  Port:     ${config.port}`);
 
 // Migrate legacy Node.js database if present (no-op for remote or already-migrated DBs).
 // Must run before initDb() opens the file. See src/db/legacy-migration.ts for details.
-if (!dbConfig.url) {
+if (!isStartOSSandbox && !dbConfig.url) {
   await maybeMigrateLegacyDb(dbConfig.path, dbConfig);
 }
 
@@ -150,6 +157,7 @@ const apple = config.storagePlans.apple;
 const appleVerifier = apple ? await createAppleVerifier(apple) : undefined;
 const appleAPI = apple ? await createAppleAPI(apple) : undefined;
 const app = await buildApp(db, storage, config, { appleVerifier });
+if (isStartOSSandbox && apple) await seedSandboxApplePlans(db, apple);
 const stopAppleReconciliation = apple && appleVerifier && appleAPI ? startAppleReconciliation(db, apple, appleVerifier, appleAPI) : undefined;
 
 // Background media moderation. Upload completion only inserts a queue row;
@@ -254,12 +262,14 @@ const server = Deno.serve(
 );
 
 // Graceful shutdown
+let stopSandboxReset: (() => void) | undefined;
 const shutdown = () => {
   console.log("\nShutting down...");
   if (pruneTimeout !== undefined) clearTimeout(pruneTimeout);
   moderation.stop();
   if (reconciliationTimeout !== undefined) clearTimeout(reconciliationTimeout);
   stopAppleReconciliation?.();
+  stopSandboxReset?.();
   pool.shutdown();
   server.shutdown();
   db.close();
@@ -269,3 +279,10 @@ const shutdown = () => {
 
 Deno.addSignalListener("SIGINT", shutdown);
 Deno.addSignalListener("SIGTERM", shutdown);
+
+if (sandboxExpiresAt !== undefined) {
+  stopSandboxReset = scheduleSandboxReset(sandboxExpiresAt, () => {
+    console.log("[apple-sandbox] Test data expired. Restarting with a clean database and blob directory.");
+    shutdown();
+  });
+}

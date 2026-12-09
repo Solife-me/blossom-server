@@ -1,14 +1,21 @@
-import { buildBlossomConfig } from './blossom-config'
-import { blossomConfigYaml } from './fileModels/blossom-config.yaml'
+import { buildAppleSandboxConfig, buildBlossomConfig } from './blossom-config'
+import {
+  appleSandboxConfigYaml,
+  blossomConfigYaml,
+} from './fileModels/blossom-config.yaml'
 import { credentialsJson } from './fileModels/credentials.json'
 import { settingsDefaults, settingsYaml } from './fileModels/settings.yaml'
 import { i18n } from './i18n'
 import { sdk } from './sdk'
-import { uiPort } from './utils'
+import { appleSandboxPort, uiPort } from './utils'
 
-export const main = sdk.setupMain(async ({ effects }) => {
-  console.info(i18n('Starting Blossom Server'))
+export const main = sdk.setupMain(async ({ effects }) =>
+  sdk.Daemons.dynamic(effects, buildDaemons),
+)
 
+const buildDaemons: Parameters<typeof sdk.Daemons.dynamic>[1] = async ({
+  effects,
+}) => {
   const settings =
     (await settingsYaml.read().const(effects)) ?? settingsDefaults
   const generatedPassword =
@@ -38,13 +45,23 @@ export const main = sdk.setupMain(async ({ effects }) => {
       )
   }
 
-  await blossomConfigYaml.write(
-    effects,
-    buildBlossomConfig(settings, generatedPassword, lnbitsUrl),
-    { allowWriteAfterConst: true },
+  const productionConfig = buildBlossomConfig(
+    settings,
+    generatedPassword,
+    lnbitsUrl,
   )
+  const sandboxConfig = buildAppleSandboxConfig(settings, productionConfig)
+  await blossomConfigYaml.write(effects, productionConfig, {
+    allowWriteAfterConst: true,
+  })
+  if (sandboxConfig) {
+    await appleSandboxConfigYaml.write(effects, sandboxConfig, {
+      allowWriteAfterConst: true,
+    })
+  }
 
-  return sdk.Daemons.of(effects).addDaemon('primary', {
+  const daemons = sdk.Daemons.of(effects).addDaemon('primary', {
+    uses: productionConfig,
     subcontainer: await sdk.SubContainer.of(
       effects,
       { imageId: 'main' },
@@ -71,4 +88,54 @@ export const main = sdk.setupMain(async ({ effects }) => {
     },
     requires: [],
   })
-})
+
+  const sandboxMount = sdk.Mounts.of().mountVolume({
+    volumeId: 'apple-sandbox',
+    subpath: null,
+    mountpoint: '/sandbox',
+    readonly: false,
+  })
+
+  if (!sandboxConfig) {
+    // Dynamic reconciliation stops the old sandbox daemon before running cleanup.
+    return daemons.addOneshot('clear-apple-sandbox', {
+      subcontainer: await sdk.SubContainer.of(
+        effects,
+        { imageId: 'main' },
+        sandboxMount,
+        'blossom-sandbox-cleanup',
+      ),
+      exec: { command: ['rm', '-rf', '--', '/sandbox/state'] },
+      requires: [],
+    })
+  }
+
+  return daemons.addDaemon('apple-sandbox', {
+    uses: sandboxConfig,
+    subcontainer: await sdk.SubContainer.of(
+      effects,
+      { imageId: 'main' },
+      sandboxMount.mountVolume({
+        volumeId: 'main',
+        subpath: 'start9',
+        mountpoint: '/data/start9',
+        readonly: true,
+      }),
+      'blossom-sandbox',
+    ),
+    exec: {
+      command: ['/usr/local/bin/docker_entrypoint.sh', '--apple-sandbox'],
+      sigtermTimeout: 30000,
+    },
+    ready: {
+      display: i18n('Taskify Sandbox'),
+      fn: () =>
+        sdk.healthCheck.checkPortListening(effects, appleSandboxPort, {
+          successMessage: i18n('Taskify Sandbox is listening'),
+          errorMessage: i18n('Taskify Sandbox is not listening'),
+        }),
+      gracePeriod: 30000,
+    },
+    requires: [],
+  })
+}

@@ -1,6 +1,6 @@
 import { i18n } from './i18n'
 import { sdk } from './sdk'
-import { uiPort } from './utils'
+import { appleSandboxPort, uiPort } from './utils'
 
 export const setInterfaces = sdk.setupInterfaces(async ({ effects }) => {
   // Keep these IDs stable so StartOS preserves the existing external bridge
@@ -35,5 +35,24 @@ export const setInterfaces = sdk.setupInterfaces(async ({ effects }) => {
     query: {},
   })
 
-  return [await origin.export([landing, admin])]
+  const sandboxOrigin = await sdk.MultiHost.of(
+    effects,
+    'apple-sandbox-multi',
+  ).bindPort(appleSandboxPort, { protocol: 'http' })
+  const sandbox = sdk.createInterface(effects, {
+    name: i18n('Taskify Sandbox'),
+    id: 'apple-sandbox',
+    description: i18n('The isolated Taskify App Store sandbox API.'),
+    type: 'api',
+    masked: false,
+    schemeOverride: null,
+    username: null,
+    path: '',
+    query: {},
+  })
+
+  return [
+    await origin.export([landing, admin]),
+    await sandboxOrigin.export([sandbox]),
+  ]
 })
