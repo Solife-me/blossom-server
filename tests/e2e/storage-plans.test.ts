@@ -392,7 +392,8 @@ Deno.test({
 
       const old = NOW() - 14 * 86_400;
       await db.execute({ sql: "UPDATE accessed SET timestamp = ?", args: [old] });
-      const prune = () => pruneStorage(db, storage, config.storage.rules, false, undefined, undefined, config.storagePlans.freeProtectedBytes);
+      const prune = () =>
+        pruneStorage(db, storage, config.storage.rules, false, undefined, undefined, undefined, { freeProtectedBytes: config.storagePlans.freeProtectedBytes });
       await prune();
       assert(await getBlob(db, sha256));
       await db.execute({ sql: "UPDATE owners SET protected_until = ? WHERE blob = ?", args: [old, sha256] });

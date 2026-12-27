@@ -16,4 +16,6 @@ if [[ ! -f "${CONFIG}" ]]; then
 fi
 
 export BLOSSOM_REQUIRE_CONFIG=1
+# StartOS renders this file from settings. Keep credentials out of console exports.
+export BLOSSOM_STARTOS=1
 exec deno run -P main.ts "${CONFIG}" "$@"

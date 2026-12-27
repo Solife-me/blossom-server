@@ -53,7 +53,7 @@ interface ModerationPageProps {
 export const ModerationPage: FC<ModerationPageProps> = (
   { records, total, page, statusFilter, counts, enabled, threshold },
 ) => {
-  const baseUrl = statusFilter ? `/admin/moderation?status=${statusFilter}` : "/admin/moderation";
+  const baseUrl = statusFilter ? `/admin/scanner?status=${statusFilter}` : "/admin/scanner";
 
   return (
     <AdminLayout title="Moderation" section="moderation">
@@ -72,7 +72,7 @@ export const ModerationPage: FC<ModerationPageProps> = (
 
       <div class="mb-4 flex flex-wrap gap-2">
         <a
-          href="/admin/moderation"
+          href="/admin/scanner"
           class={!statusFilter
             ? "px-3 py-2 rounded text-xs font-medium bg-purple-700 text-white"
             : "px-3 py-2 rounded text-xs font-medium bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-white transition-colors"}
@@ -82,7 +82,7 @@ export const ModerationPage: FC<ModerationPageProps> = (
         {(["flagged", "pending", "error", "approved"] as const).map((status) => (
           <a
             key={status}
-            href={`/admin/moderation?status=${status}`}
+            href={`/admin/scanner?status=${status}`}
             class={statusFilter === status
               ? "px-3 py-2 rounded text-xs font-medium bg-purple-700 text-white capitalize"
               : "px-3 py-2 rounded text-xs font-medium bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-white transition-colors capitalize"}

@@ -5,7 +5,7 @@
     "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
   },
   "dependencies": {
-    "@start9labs/start-sdk": "3.0.3"
+    "@start9labs/start-sdk": "5.0.1"
   },
   "overrides": {
     "@start9labs/start-sdk": "$@start9labs/start-sdk",

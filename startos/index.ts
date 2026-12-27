@@ -8,4 +8,11 @@ import { dependencies } from './dependencies'
 import { manifest as sdkManifest } from './manifest'
 import { versionGraph } from './versions'
 
-export const manifest = buildManifest(versionGraph, sdkManifest, dependencies)
+import { i18n } from './i18n'
+
+export const manifest = buildManifest({
+  versionGraph,
+  manifest: sdkManifest,
+  dependencies,
+  i18n,
+})

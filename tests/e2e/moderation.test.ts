@@ -5,7 +5,7 @@ import { ConfigSchema } from "../../src/config/schema.ts";
 import { initDb } from "../../src/db/client.ts";
 import { deleteBlob, getBlob, insertBlob } from "../../src/db/blobs.ts";
 import { enqueueModeration, getModerationByBlob } from "../../src/db/moderation.ts";
-import { runModerationOnce } from "../../src/moderation/service.ts";
+import { runModerationOnce } from "../../src/moderation/background.ts";
 import { buildApp } from "../../src/server.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 
@@ -60,7 +60,7 @@ Deno.test("flagging quarantines public media and admin approval restores it", as
     assertEquals(hidden.status, 404);
 
     const blockedPage = await app.fetch(
-      new Request("http://localhost/admin/moderation", {
+      new Request("http://localhost/admin/scanner", {
         headers: { Authorization: basicAuth("admin", "secret") },
       }),
     );

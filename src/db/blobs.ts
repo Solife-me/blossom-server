@@ -62,10 +62,26 @@ export async function hasBlob(db: Client, sha256: string): Promise<boolean> {
   return rs.rows.length > 0;
 }
 
+/**
+ * Insert blob metadata (ignored if it exists) and grant ownership to a pubkey.
+ *
+ * Ownership contract: `accessed` never moves backwards. It is written as the
+ * later of the stored timestamp and `blob.uploaded`, so pass a fresh record
+ * (`uploaded: now`) for a verified full upload to refresh last access, and the
+ * stored record for a dedup grant to leave it untouched. `blobs` stays
+ * `INSERT OR IGNORE`, so `blob.uploaded` never rewrites first-upload time.
+ *
+ * No owner row is created for a blob currently linked as a thumbnail: its
+ * bytes are public, so possessing them proves nothing about having uploaded it.
+ *
+ * `ownerUploaded` is when this pubkey gained ownership; for dedup grants on an
+ * existing blob it must be the current time, not the blob's first upload time.
+ */
 export async function insertBlob(
   db: Client,
   blob: BlobRecord,
   uploaderPubkey: string,
+  ownerUploaded: number = Math.floor(Date.now() / 1000),
   protectedUntil?: number,
 ): Promise<void> {
   await db.batch(
@@ -81,14 +97,13 @@ export async function insertBlob(
         ],
       },
       {
-        sql: protectedUntil === undefined
-          ? "INSERT OR IGNORE INTO owners (blob, pubkey) VALUES (?, ?)"
-          : "INSERT OR IGNORE INTO owners (blob, pubkey, protected_until) VALUES (?, ?, ?)",
-        args: protectedUntil === undefined ? [blob.sha256, uploaderPubkey] : [blob.sha256, uploaderPubkey, protectedUntil],
+        sql: `INSERT OR IGNORE INTO owners (blob, pubkey, uploaded, protected_until)
+              SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM media_thumbnails mt WHERE mt.thumbnail_sha256 = ?)`,
+        args: [blob.sha256, uploaderPubkey, ownerUploaded, protectedUntil ?? null, blob.sha256],
       },
       {
         sql: `INSERT INTO accessed (blob, timestamp) VALUES (?, ?)
-              ON CONFLICT (blob) DO UPDATE SET timestamp = MAX(timestamp, excluded.timestamp)`,
+              ON CONFLICT(blob) DO UPDATE SET timestamp = MAX(timestamp, excluded.timestamp)`,
         args: [blob.sha256, blob.uploaded],
       },
     ],
@@ -113,7 +128,8 @@ export async function insertBlobRecord(
         ],
       },
       {
-        sql: `INSERT OR REPLACE INTO accessed (blob, timestamp) VALUES (?, ?)`,
+        sql: `INSERT INTO accessed (blob, timestamp) VALUES (?, ?)
+              ON CONFLICT(blob) DO UPDATE SET timestamp = MAX(timestamp, excluded.timestamp)`,
         args: [blob.sha256, blob.uploaded],
       },
     ],
@@ -173,11 +189,24 @@ export async function touchBlob(
 export async function listBlobsByPubkey(
   db: Client,
   pubkey: string,
-  opts: { limit?: number; cursor?: string; since?: number; until?: number },
+  opts: {
+    limit?: number;
+    cursor?: string;
+    since?: number;
+    until?: number;
+    type?: string;
+  },
 ): Promise<BlobRecord[]> {
   const limit = Math.min(opts.limit ?? 100, 1000);
-  const conditions: string[] = ["o.pubkey = ?"];
+  const conditions: string[] = ["o.pubkey = ?", "NOT EXISTS (SELECT 1 FROM banned_blobs ban WHERE ban.sha256 = b.sha256)"];
   const args: (string | number)[] = [pubkey];
+
+  if (opts.type) {
+    // MIME-type prefix filter (e.g. "image" -> image/*, "video/mp4" -> exact).
+    // The route validates the charset; "_" is a LIKE wildcard — escape it.
+    conditions.push("COALESCE(b.type, 'application/octet-stream') LIKE ? ESCAPE '\\'");
+    args.push(opts.type.replace(/_/g, "\\_") + "%");
+  }
 
   if (opts.cursor) {
     // cursor is the sha256 of the last blob in the previous page
@@ -320,15 +349,19 @@ export async function getMediaThumbnailsForParent(
   }));
 }
 
-/** Check whether a pubkey is an owner of a blob. */
-export async function isReferencedThumbnail(db: Client, hash: string): Promise<boolean> {
-  const result = await db.execute({
-    sql: "SELECT 1 FROM media_thumbnails WHERE thumbnail_sha256 = ? LIMIT 1",
-    args: [hash],
+/** True when the hash is the generated thumbnail of a stored (non-deleted) parent blob. */
+export async function isThumbnailOfStoredBlob(db: Client, sha256: string): Promise<boolean> {
+  const rs = await db.execute({
+    sql: `SELECT EXISTS (
+            SELECT 1 FROM media_thumbnails mt
+            JOIN blobs p ON p.sha256 = mt.parent_sha256
+            WHERE mt.thumbnail_sha256 = ?)`,
+    args: [sha256],
   });
-  return result.rows.length > 0;
+  return Number(rs.rows[0][0]) === 1;
 }
 
+/** Check whether a pubkey is an owner of a blob. */
 export async function isOwner(
   db: Client,
   sha256: string,
@@ -357,6 +390,34 @@ export interface PruneCursor {
   sha256: string;
 }
 
+/** What a prune recheck compares its scanned candidate with: the stored type, the first upload and the last access. */
+export interface BlobRetention {
+  type: string | null;
+  uploaded: number;
+  /** Unix timestamp from the accessed table, or null if the blob has never been accessed. */
+  accessed: number | null;
+}
+
+/** Fresh retention fields for one stored blob, read in one statement. Null when no row is stored. */
+export async function getBlobRetention(
+  db: Client,
+  sha256: string,
+): Promise<BlobRetention | null> {
+  const rs = await db.execute({
+    sql: `SELECT b.type, b.uploaded, a.timestamp
+          FROM blobs b LEFT JOIN accessed a ON a.blob = b.sha256
+          WHERE b.sha256 = ?`,
+    args: [sha256],
+  });
+  const row = rs.rows[0];
+  if (!row) return null;
+  return {
+    type: row[0] as string | null,
+    uploaded: row[1] as number,
+    accessed: row[2] as number | null,
+  };
+}
+
 export async function getBlobsForPrune(
   db: Client,
   cutoff: number,
@@ -367,7 +428,7 @@ export async function getBlobsForPrune(
   const timestamp = source === "accessed" ? "a.timestamp" : "b.uploaded";
   const tieBreaker = source === "accessed" ? "a.blob" : "b.sha256";
   const joinAccessed = source === "accessed" ? "JOIN accessed a ON a.blob = b.sha256" : "";
-  const conditions = [`${timestamp} < ?`];
+  const conditions = [`${timestamp} < ?`, "NOT EXISTS (SELECT 1 FROM banned_blobs ban WHERE ban.sha256 = b.sha256)"];
   const args: (string | number)[] = [cutoff];
 
   if (cursor) {
@@ -422,7 +483,7 @@ const BLOB_SORT_COLUMNS = new Set(["sha256", "type", "size", "uploaded"]);
 export async function listAllBlobs(
   db: Client,
   opts: {
-    filter?: { q?: string; type?: string | string[] };
+    filter?: { q?: string; type?: string | string[]; owner?: string };
     sort?: [string, string];
     limit?: number;
     offset?: number;
@@ -434,6 +495,10 @@ export async function listAllBlobs(
   if (opts.filter?.q) {
     conditions.push("(b.sha256 LIKE ? OR b.type LIKE ?)");
     args.push(`%${opts.filter.q}%`, `%${opts.filter.q}%`);
+  }
+  if (opts.filter?.owner) {
+    conditions.push("EXISTS (SELECT 1 FROM owners ox WHERE ox.blob = b.sha256 AND ox.pubkey = ?)");
+    args.push(opts.filter.owner);
   }
   if (opts.filter?.type !== undefined) {
     const types = Array.isArray(opts.filter.type) ? opts.filter.type : [opts.filter.type];
@@ -488,7 +553,7 @@ export async function listAllBlobs(
  */
 export async function countBlobs(
   db: Client,
-  filter?: { q?: string; type?: string | string[] },
+  filter?: { q?: string; type?: string | string[]; owner?: string },
 ): Promise<number> {
   const conditions: string[] = [];
   const args: (string | number)[] = [];
@@ -496,6 +561,10 @@ export async function countBlobs(
   if (filter?.q) {
     conditions.push("(sha256 LIKE ? OR type LIKE ?)");
     args.push(`%${filter.q}%`, `%${filter.q}%`);
+  }
+  if (filter?.owner) {
+    conditions.push("EXISTS (SELECT 1 FROM owners ox WHERE ox.blob = blobs.sha256 AND ox.pubkey = ?)");
+    args.push(filter.owner);
   }
   if (filter?.type !== undefined) {
     const types = Array.isArray(filter.type) ? filter.type : [filter.type];
@@ -647,6 +716,7 @@ export async function countBlobsByPubkey(
 }
 
 export interface OwnerlessScanRecord {
+  size: number;
   sha256: string;
   type: string | null;
   prunable: boolean;
@@ -661,8 +731,10 @@ export async function getOwnerlessBlobCandidates(
   const rs = await db.execute({
     sql: `
       SELECT b.sha256, b.type,
-             NOT EXISTS (SELECT 1 FROM owners o WHERE o.blob = b.sha256)
-             AND NOT EXISTS (SELECT 1 FROM media_thumbnails mt WHERE mt.thumbnail_sha256 = b.sha256) AS prunable
+              NOT EXISTS (SELECT 1 FROM owners o WHERE o.blob = b.sha256)
+               AND NOT EXISTS (SELECT 1 FROM banned_blobs ban WHERE ban.sha256 = b.sha256)
+              AND NOT EXISTS (SELECT 1 FROM media_thumbnails mt WHERE mt.thumbnail_sha256 = b.sha256) AS prunable,
+              b.size
       FROM blobs b
       ${cursorCondition}
       ORDER BY b.sha256 ASC
@@ -674,5 +746,6 @@ export async function getOwnerlessBlobCandidates(
     sha256: row[0] as string,
     type: row[1] as string | null,
     prunable: Boolean(row[2]),
+    size: Number(row[3]),
   }));
 }

@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  DENO_NO_PACKAGE_JSON: "1"
+
 jobs:
   test:
     name: Deno Tests
@@ -24,6 +27,11 @@ jobs:
 
       - name: Verify runtime TLS trust store
         run: deno task check:runtime
+
+      - name: Install media dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
 
       - name: Build UI assets
         run: deno task build

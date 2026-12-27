@@ -6,10 +6,29 @@
 let
   inherit (pkgs) lib;
 
-  # Deno runtime selection — warns when nixpkgs ships a Deno that still trusts
-  # the certificate roots affected by the October 2026 intermediate CA key
-  # compromise. See nix/deno.nix.
   denoRuntime = (import ./deno.nix { inherit pkgs; }).deno;
+
+  adminBundleHash = "sha256-62osPxqKl9vtFCA3rKPUQ/0nzxFgEArT6cjsrDF/xCA=";
+  adminBundle = (pkgs.buildDenoBundle {
+    pname = "blossom-server-admin";
+    deno = denoRuntime;
+    inherit version src;
+    configFile = "src/admin/client/deno.json";
+    lockFile = "src/admin/client/deno.lock";
+    entrypoint = "src/admin/client/main.tsx";
+    bundleName = "client.js";
+    bundleFlags = [
+      "--minify"
+      "--platform=browser"
+    ];
+    hash = adminBundleHash;
+  }).overrideAttrs {
+    postBuild = ''
+      deno run --frozen --lock=src/admin/styles/deno.lock \
+        --config=src/admin/styles/deno.json -A npm:@tailwindcss/cli@4.3.5 \
+        -i src/admin/styles/input.css -o "$out/styles.css" --minify
+    '';
+  };
 
   clientBundle = pkgs.buildDenoBundle {
     pname = "blossom-server-client";
@@ -26,7 +45,7 @@ let
       "--platform=browser"
     ];
 
-    hash = "sha256-f6m9WuXk0BFxstULgQHyAdWPPGv7uvYHXqEfFAEnXqY=";
+    hash = "sha256-D9y6ZLI/BaId8+7dnn1AI+iV4uo+D1q6V0wa+fH2BOM=";
   };
 
   styles = pkgs.runCommand "blossom-server-styles-${version}.css" {
@@ -40,13 +59,13 @@ let
       --minify
   '';
 
-  blossom-server = pkgs.buildDenoApplication {
+  blossom-server = lib.makeOverridable pkgs.buildDenoApplication {
     pname = "blossom-server";
     inherit version src;
 
     entrypoint = "main.ts";
     deno = denoRuntime;
-    denoDepsHash = "sha256-LaV+xImSqlEx0YZKOEIse0/LHHDdNauLGgR9VtTpzzs=";
+    denoDepsHash = "sha256-3rPzLb76AtvNMMqnlHcKpWptb+GK/CPFNV54QP7fXEM=";
     runtimeInputs = [ pkgs.ffmpeg ];
     runFlags = [
       "-P"
@@ -55,6 +74,9 @@ let
     ];
 
     postPatch = ''
+      mkdir -p public/admin
+      cp ${adminBundle}/client.js public/admin/client.js
+      cp ${adminBundle}/styles.css public/admin/styles.css
       cp ${clientBundle}/client.js public/client.js
       cp ${styles} public/styles.css
     '';
@@ -68,6 +90,6 @@ let
 in
 {
   default = blossom-server;
-  inherit blossom-server clientBundle styles;
+  inherit blossom-server clientBundle adminBundle styles;
   denoDeps = blossom-server.denoDeps;
 }

@@ -1,23 +1,5 @@
+/** @jsxImportSource @hono/hono/jsx */
 import type { Child, FC } from "@hono/hono/jsx";
-
-// Shared inline JS helpers: confirm → fetch → reload for action buttons.
-// Defined once in the layout head, used across all admin pages.
-const ACTION_SCRIPT = `
-async function adminAction(url, method, msg) {
-  if (!confirm(msg)) return;
-  try {
-    const res = await fetch(url, { method });
-    if (res.ok) {
-      location.reload();
-    } else {
-      const body = await res.json().catch(() => ({}));
-      alert('Error ' + res.status + (body.error ? ': ' + body.error : ''));
-    }
-  } catch (e) {
-    alert('Request failed: ' + e.message);
-  }
-}
-`;
 
 const ADMIN_STYLE = `
 @media (max-width: 767px) {
@@ -64,10 +46,12 @@ interface LayoutProps {
 }
 
 const NAV_ITEMS = [
-  { id: "blobs", label: "Blobs", href: "/admin/blobs" },
+  { id: "console", label: "Dashboard", href: "/admin" },
+  { id: "bans", label: "Bans", href: "/admin/moderation" },
+  { id: "blobs", label: "Blobs", href: "/admin/content" },
   { id: "users", label: "Users", href: "/admin/users" },
   { id: "rules", label: "Rules", href: "/admin/rules" },
-  { id: "moderation", label: "Moderation", href: "/admin/moderation" },
+  { id: "moderation", label: "Media scanner", href: "/admin/scanner" },
   { id: "storage", label: "Storage plans", href: "/admin/storage" },
   { id: "reports", label: "Reports", href: "/admin/reports" },
 ] as const;
@@ -81,8 +65,7 @@ export const AdminLayout: FC<LayoutProps> = ({ title, section, children }) => (
       <link rel="stylesheet" href="/styles.css" />
       {/* deno-fmt-ignore */}
       <style dangerouslySetInnerHTML={{ __html: ADMIN_STYLE }} />
-      {/* deno-fmt-ignore */}
-      <script dangerouslySetInnerHTML={{ __html: ACTION_SCRIPT }} />
+      <script src="/admin.js" defer />
     </head>
     <body class="bg-gray-950 text-gray-100 min-h-screen antialiased">
       <div class="min-h-screen md:flex">

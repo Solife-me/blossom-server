@@ -15,7 +15,7 @@ BUD-11 Nostr signed events (kind 24242). The admin dashboard is server-side rend
 ## Commands
 
 All application commands use the **Deno** toolchain. The root `package.json` exists only for compiling the StartOS package wrapper; it is not used by the
-application runtime.
+application runtime. Export `DENO_NO_PACKAGE_JSON=1` for Deno commands so the server lock matches the Docker and Nix builds.
 
 ```sh
 # Development (file-watching)
@@ -344,7 +344,7 @@ const List = () => (
 8. **Deno >= 2.9.8 is required.** Deno validates TLS against the certificate roots and compromised-key denylist compiled into the binary, not the operating
    system CA bundle. 2.9.8 is the first release that distrusts the eMudhra intermediates involved in the October 2026 CA-key compromise, so an older runtime
    leaves outbound TLS open to interception. The container images pin a patched Deno, CI runs `deno task check:runtime`, and startup fails by default. The Nix
-   package also fails closed via `nix/deno.nix` until nixpkgs ships a fixed Deno. Never lower `MINIMUM_DENO_VERSION` in `src/utils/runtime.ts`.
+   package pins a patched release via `nix/deno.nix` until nixpkgs ships a fixed Deno. Never lower `MINIMUM_DENO_VERSION` in `src/utils/runtime.ts`.
 
 ---
 

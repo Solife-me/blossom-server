@@ -1,5 +1,21 @@
 # blossom-server
 
+## 6.5.2:0 - 2026-12-27
+
+### Minor Changes
+
+- Integrate upstream Blossom Server through 6.5.2, including the management console, upload deadlines, ownership checks, and media limits.
+- Reach Solife storage plans and the public-media scanner from the new console. The scanner review queue is now at `/admin/scanner`.
+- Update the StartOS wrapper to SDK 5.0.1. This release requires StartOS 0.4.3 or later.
+
+### Patch Changes
+
+- Include automatic paid protection renewals alongside the Taskify sandbox and HTTPS signature fix. Respect active protection during scheduled, manual, and
+  preview pruning.
+- Restore the stylesheet and separately served action script for the storage and scanner pages.
+- Keep the storage counter triggers and existing plan data when updating the database.
+- Use Deno 2.9.9 for both StartOS architectures and the Docker and Nix builds.
+
 ## 6.5.0:14 - 2026-12-09
 
 ### Patch Changes
@@ -90,6 +106,80 @@
   version files.
 - Repackage the StartOS service with StartOS SDK 3.0.3, preserve existing StartOS settings during SDK-managed file updates, and restore direct upgrades from
   package version 6.2.1:0. The package now requires StartOS 0.4.0.2 or later.
+
+## 6.5.2 - 2026-12-23
+
+### Patch Changes
+
+- Keep a blob's last-access time from moving backwards when another owner re-uploads or mirrors it through `PUT /upload`, `PUT /mirror`, or `PUT /media`, so
+  `basis: accessed` retention rules no longer prune recently read blobs.
+- Require `PUT /upload` with `X-SHA-256` to send the blob's bytes before granting ownership of a stored blob, answering `409` when the body's size or hash does
+  not match, and stop granting ownership of generated thumbnails.
+- `DELETE /:sha256` no longer removes a generated media thumbnail's file while its parent blob is still stored; thumbnails are removed together with their
+  parent, as documented.
+- Store a blob's bytes once per SHA-256: re-uploading them through `PUT /upload` or `/media` with a different `Content-Type` no longer leaves a second file that
+  `DELETE`, pruning, and moderation cannot remove, answers `200` with the stored descriptor, and a reused thumbnail's `thumb` URL now carries the stored type.
+- Report the shared blobs and thumbnails that a `unique` admin user ban leaves available, with their owners, in the `POST /admin/api/bans/pubkeys` result and
+  the ban dialog, so co-owners added by any key cannot silently keep content online.
+- Delete a blob's unused generated thumbnails with admin blob deletion and user-content deletion (`DELETE /admin/api/blobs/:sha256`,
+  `DELETE /admin/api/users/:pubkey`).
+- Cut a `PUT /mirror` whose origin sends no data for `mirror.bodyIdleTimeout` (new, default 60 s) or exceeds `mirror.bodyTimeout`, end a mirror whose client
+  disconnects, and abandon a `PUT /upload` or `PUT /media` body stalled for `upload.bodyIdleTimeout` (new, default 60 s) with `408`, so none of them holds an
+  upload worker slot for as long as its connection stays open.
+- Keep a blob that was read or re-uploaded after the retention scan selected it, and stop a simultaneous `DELETE` or prune from leaving a blob record without
+  its file during `PUT /mirror` and `PUT /media`.
+
+## 6.5.1 - 2026-12-21
+
+### Patch Changes
+
+- Retain admin reports after dismissal and blob removal, with status, availability, reporter, and owner filters, profile links to filtered views, and explicit
+  cleanup for dismissed reports or missing blobs.
+- Default admin user bans to taking uniquely owned content offline, with independent keep/ban/remove and unique/all ownership controls, retained banned-file
+  cleanup in Moderation, and revalidated blob downloads so later bans block cached responses.
+- Pin the Docker runtime to Deno 2.9.9 on Debian for the V8 JSON parser security fix ([#81](https://github.com/hzrd149/blossom-server/pull/81)).
+- Allow Nix users to override the Deno runtime through the `blossom-server` package.
+
+## 6.5.0 - 2026-11-21
+
+### Minor Changes
+
+- Strip source metadata and chapters from new `/media` video transcodes unless `media.video.keepMetadata` is enabled.
+- Add `media.optimizeByDefault` to pre-select optimization in the landing uploader.
+- Add MIME-prefix filtering with `?type=` on `GET /list/:pubkey`, treating untyped uploads as `application/octet-stream`.
+- Replace `/admin` with a console featuring content previews, bulk deletion, Nostr profiles, report moderation, and global search.
+- Add an admin rule builder with upload checks and pruning controls, preserving YAML comments and hot-reloading `storage.rules`, with config export for
+  read-only files.
+- Add optional `enabled` and `note` fields to storage rules.
+- Add admin pubkey and blob bans to block uploads, mirrors, and reports from banned users and delete and prevent re-uploading banned blobs.
+- Add `nip05Domains` storage allowlists, refreshed from domain Nostr directories every `storage.nip05.refreshIntervalMs`.
+- Add storage rule `basis: uploaded` to expire blobs a fixed time after upload instead of after last access.
+- Add `network.trustedProxies` and `network.clientIpHeader` to resolve client IPs behind reverse proxies.
+- Add opt-in Prometheus `metrics` for HTTP, storage, workers, and pruning, plus a Docker Compose `monitoring` profile.
+
+### Patch Changes
+
+- Improve landing upload and mirror throughput with bounded concurrency, batched authorization, and progress preserved across uploader tabs.
+- Bound media processing resources and video subprocess execution on `/media`, `/upload`, and `/mirror` (#75).
+- Fix MIME detection hangs on malformed ASF uploads by upgrading `file-type` to v22 (GHSA-5v7r-6r5c-r473).
+- Reject fractional and unsafe BUD-11 `created_at` timestamps with HTTP 400 (#73).
+- Restore S3 `publicURL` redirects for blob downloads, including Range requests, instead of returning 404 (#68).
+- Keep blob records until storage deletion succeeds so failed prune deletions are retried (#33).
+- Reject cross-site admin mutations and throttle failed `/admin` logins per IP with exponential backoff (#74).
+- Revalidate the landing page and public assets so browsers receive updates after deployment.
+
+## 6.4.2 - 2026-11-06
+
+### Minor Changes
+
+- Add the `landing.showStats` option to hide the "Server Stats" section of the landing page; contributed by [@nogringo](https://github.com/nogringo) in
+  [#70](https://github.com/hzrd149/blossom-server/pull/70).
+
+### Patch Changes
+
+- Fix the `docker-compose.yml` health check, which always marked the container unhealthy because the image has no `wget`. It now probes with Deno and also
+  passes when the landing page is disabled; contributed by [@nogringo](https://github.com/nogringo) in [#69](https://github.com/hzrd149/blossom-server/pull/69).
+- Fix the landing page showing two nested scrollbars by disabling the window.nostr.js page overflow style injection.
 
 ## 6.4.1 - 2026-10-06
 

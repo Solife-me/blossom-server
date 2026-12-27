@@ -20,6 +20,7 @@ import type { BlossomVariables } from "../middleware/auth.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import type { Config } from "../config/schema.ts";
 import { isActiveContentMime, mimeToExt } from "../utils/mime.ts";
+import { isBlobBanned } from "../db/moderation/bans.ts";
 
 const BLOB_PATH_RE = /^([0-9a-f]{64})(?:\.[a-z0-9]{1,10})*$/i;
 
@@ -47,7 +48,7 @@ export function ifNoneMatchMatches(headerValue: string | undefined, etag: string
 export function buildBlobsRouter(
   db: Client,
   storage: IBlobStorage,
-  _config: Config,
+  config: Config,
 ): Hono<{ Variables: BlossomVariables }> {
   const app = new Hono<{ Variables: BlossomVariables }>();
 
@@ -60,6 +61,11 @@ export function buildBlobsRouter(
 
     if (!hash) {
       return next();
+    }
+    // Must precede conditional responses, storage access, and public S3 redirects.
+    if (await isBlobBanned(db, hash)) {
+      ctx.header("Cache-Control", "no-store");
+      return errorResponse(ctx, 404, "Blob not found");
     }
 
     // Optional auth enforcement for private blobs (config-gated, not implemented in v1)
@@ -95,7 +101,7 @@ export function buildBlobsRouter(
       "Content-Type": mimeType,
       "Content-Length": String(blob.size),
       "Accept-Ranges": "bytes",
-      "Cache-Control": "public, max-age=31536000, immutable",
+      "Cache-Control": "public, no-cache",
       ETag: `"${hash}"`,
       "Last-Modified": new Date(blob.uploaded * 1000).toUTCString(),
       "X-Content-Type-Options": "nosniff",
@@ -126,6 +132,14 @@ export function buildBlobsRouter(
 
     if (ctx.req.method === "HEAD") {
       return ctx.body(null, 200, headers);
+    }
+
+    // S3 public downloads are served by the CDN, including Range requests.
+    // Use the stored extension, not the cosmetic extension in the request URL.
+    const publicURL = config.storage.backend === "s3" ? config.storage.s3?.publicURL : undefined;
+    if (publicURL) {
+      const key = ext ? `${hash}.${ext}` : hash;
+      return ctx.redirect(`${publicURL.replace(/\/$/, "")}/${key}`, 302);
     }
 
     // Range request support (BUD-01)
@@ -216,7 +230,7 @@ export function parseRange(
  * Falls back to stream-slicing over the full read() stream when readRange()
  * is not implemented (e.g. a custom IBlobStorage that only provides the base interface).
  */
-async function readRange(
+export async function readRange(
   storage: IBlobStorage,
   hash: string,
   ext: string,
@@ -235,14 +249,20 @@ async function readRange(
   let bytesSkipped = 0;
   let bytesRead = 0;
   const length = end - start + 1;
+  const reader = fullStream.getReader();
+  let cancelled = false;
 
   return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const reader = fullStream.getReader();
+    async pull(controller) {
       try {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (cancelled) return;
+          if (done) {
+            reader.releaseLock();
+            controller.close();
+            return;
+          }
           if (!value) continue;
 
           // Skip bytes before start
@@ -264,12 +284,26 @@ async function readRange(
             bytesRead += toRead;
           }
 
-          if (bytesRead >= length) break;
+          if (bytesRead >= length) {
+            controller.close();
+            await reader.cancel();
+            reader.releaseLock();
+          }
+          return;
         }
-      } finally {
-        reader.cancel().catch(() => {});
-        controller.close();
+      } catch (error) {
+        if (!cancelled) controller.error(error);
+        await reader.cancel(error).catch(() => {});
+        reader.releaseLock();
       }
     },
-  });
+    async cancel(reason) {
+      cancelled = true;
+      try {
+        await reader.cancel(reason);
+      } finally {
+        reader.releaseLock();
+      }
+    },
+  }, { highWaterMark: 0 });
 }

@@ -1,178 +1,218 @@
-import type { Client } from "@libsql/client";
-import type { Config, ModerationConfig } from "../config/schema.ts";
-import type { BlobRecord } from "../db/blobs.ts";
+/**
+ * ModerationService — local pubkey and blob bans (docs/moderation/local-bans.md). Main thread
+ * only; attached to the runtime as `runtime.moderation`.
+ *
+ * Request-path checks:
+ * - isPubkeyBanned(): synchronous, in-memory.
+ * - isHashBanned(): local raw-hash ban (one indexed lookup).
+ */
+
 import { withBlobMutation } from "../quota/storage.ts";
-import { deleteBlob, getBlob } from "../db/blobs.ts";
-import { enqueueExistingMedia, enqueueModeration, listPendingModeration, updateModeration } from "../db/moderation.ts";
+import type { Client } from "@libsql/client";
 import type { IBlobStorage } from "../storage/interface.ts";
+import { BAN_CATEGORIES, type BanCategory, HEX64_RE, normalizePubkey } from "../policy/moderation-schema.ts";
+import {
+  type BannedBlobRecord,
+  type BannedPubkeyRecord,
+  createModerationDatabase,
+  type ListedBannedBlobRecord,
+  type ModerationDatabase,
+  type Page,
+  type PageQuery,
+  type SkippedBlobRecord,
+} from "../db/moderation/index.ts";
+import { removeStoredBlob } from "./remove-blob.ts";
 import { mimeToExt } from "../utils/mime.ts";
-import { type BlobScanner, scanStoredBlob, shouldScanBlob } from "./scan.ts";
 
-export interface ModerationRunResult {
-  scanned: number;
-  approved: number;
-  flagged: number;
-  deleted: number;
-  skipped: number;
-  errors: number;
-}
-
-export interface ModerationService {
-  runOnce(): Promise<ModerationRunResult>;
-  stop(): void;
-}
-
-export interface ModerationRunOptions {
-  scan?: BlobScanner;
-  onResult?: (result: ModerationRunResult) => void;
-}
-
-/** Queue an eligible blob without adding scanner work to the upload request. */
-export function maybeEnqueueModeration(
-  db: Client,
-  config: ModerationConfig,
-  blob: BlobRecord,
-  pubkey: string,
-): void {
-  if (!shouldScanBlob(blob, config)) return;
-  enqueueModeration(db, { blob: blob.sha256, pubkey, type: blob.type })
-    .catch((err) => console.warn("[moderation] Failed to enqueue blob:", err));
-}
-
-async function processOne(
-  db: Client,
-  storage: IBlobStorage,
-  config: ModerationConfig,
-  record: Awaited<ReturnType<typeof listPendingModeration>>[number],
-  scan: BlobScanner,
-): Promise<Exclude<keyof ModerationRunResult, "scanned">> {
-  const blob = await getBlob(db, record.blob);
-  if (!blob) return "skipped";
-
-  if (!shouldScanBlob(blob, config)) {
-    await updateModeration(db, record.id, {
-      status: "approved",
-      detail: "Skipped: not public unencrypted image/video content",
-    });
-    return "skipped";
-  }
-
-  if (config.maxScanBytes > 0 && blob.size > config.maxScanBytes) {
-    await updateModeration(db, record.id, {
-      status: "approved",
-      detail: `Skipped: ${blob.size} bytes exceeds moderation.maxScanBytes`,
-    });
-    return "skipped";
-  }
-
-  try {
-    const result = await scan(storage, blob, config);
-    const flagged = result.score >= config.threshold;
-    if (!flagged) {
-      await updateModeration(db, record.id, {
-        status: "approved",
-        score: result.score,
-        labels: result.labels,
-        detail: result.detail,
-      });
-      return "approved";
-    }
-
-    if (config.onFlag === "quarantine") {
-      await updateModeration(db, record.id, {
-        status: "flagged",
-        score: result.score,
-        labels: result.labels,
-        detail: result.detail,
-      });
-      return "flagged";
-    }
-
-    await withBlobMutation(db, async () => {
-      await storage.remove(blob.sha256, mimeToExt(blob.type)).catch((err) => {
-        console.warn(`[moderation] Failed to remove flagged blob ${blob.sha256} from storage:`, err);
-      });
-      await deleteBlob(db, blob.sha256);
-    });
-    return "deleted";
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    await updateModeration(db, record.id, { status: "error", detail });
-    return "errors";
+/** Invalid input to a moderation operation (maps to HTTP 400). */
+export class ModerationInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModerationInputError";
   }
 }
 
-export async function runModerationOnce(
-  db: Client,
-  storage: IBlobStorage,
-  config: ModerationConfig,
-  options: ModerationRunOptions = {},
-): Promise<ModerationRunResult> {
-  const result: ModerationRunResult = {
-    scanned: 0,
-    approved: 0,
-    flagged: 0,
-    deleted: 0,
-    skipped: 0,
-    errors: 0,
-  };
-  if (!config.enabled) return result;
-
-  const pending = await listPendingModeration(db, config.concurrency);
-  result.scanned = pending.length;
-  const scan = options.scan ?? scanStoredBlob;
-  await Promise.all(pending.map(async (record) => {
-    const outcome = await processOne(db, storage, config, record, scan);
-    result[outcome]++;
-  }));
-  return result;
+export interface BanPubkeyInput {
+  /** Hex or npub. */
+  pubkey: string;
+  reason?: BanCategory | null;
+  note?: string | null;
+  content?: "keep" | "remove" | "ban";
+  scope?: "unique" | "all";
 }
 
-export function startModeration(
-  db: Client,
-  storage: IBlobStorage,
-  config: Config,
-  options: ModerationRunOptions = {},
-): ModerationService {
-  const moderation = config.moderation;
-  let stopped = false;
-  let timeout: ReturnType<typeof setTimeout> | undefined;
+export interface BanPubkeyResult {
+  pubkey: string;
+  /** @deprecated Always zero: actions retain ownership or delete the content itself. */
+  removedOwnership: number;
+  /** Hashes whose records were deleted. */
+  deleted: string[];
+  banned: string[];
+  /**
+   * Blobs the scope left available, with their owners: shared blobs under `unique`, and
+   * generated thumbnails that have an owner or serve an unaffected parent in both scopes.
+   * The first 500; `skippedCount` is exact.
+   */
+  skipped: SkippedBlobRecord[];
+  skippedCount: number;
+}
 
-  const schedule = (delay: number) => {
-    if (stopped || !moderation.enabled) return;
-    timeout = setTimeout(run, delay);
-  };
-  const run = async () => {
-    let hadWork = false;
-    try {
-      const result = await runModerationOnce(db, storage, moderation, options);
-      hadWork = result.scanned >= moderation.concurrency;
-      options.onResult?.(result);
-      if (result.scanned > 0) {
-        console.log(
-          `[moderation] scanned=${result.scanned} approved=${result.approved} flagged=${result.flagged} deleted=${result.deleted} skipped=${result.skipped} errors=${result.errors}`,
-        );
+export interface BanBlobInput {
+  sha256: string;
+  category: BanCategory;
+  note?: string | null;
+}
+
+export interface BanBlobResult {
+  /** Every hash that now has a ban row: the blob and its related derivative/original/thumbnails. */
+  banned: string[];
+  /** Hashes whose stored records were deleted. */
+  deleted: string[];
+  /** @deprecated Always zero: bans retain reports. Kept for API compatibility. */
+  reportsResolved: number;
+}
+
+export class ModerationService {
+  /** Moderation queries over the runtime database. */
+  readonly database: ModerationDatabase;
+  private readonly bannedPubkeys = new Set<string>();
+
+  constructor(
+    private readonly db: Client,
+    private readonly storage: IBlobStorage,
+  ) {
+    this.database = createModerationDatabase(db);
+  }
+
+  /** Load banned pubkeys into memory. */
+  async init(): Promise<void> {
+    this.bannedPubkeys.clear();
+    for (const pubkey of await this.database.loadBannedPubkeys()) this.bannedPubkeys.add(pubkey);
+  }
+
+  // --- Request-path checks ---
+
+  isPubkeyBanned(pubkey: string): boolean {
+    return this.bannedPubkeys.has(pubkey);
+  }
+
+  /** True when the hash has a local blob ban. */
+  isHashBanned(sha256: string): Promise<boolean> {
+    return this.database.isBlobBanned(sha256);
+  }
+
+  // --- Pubkey bans ---
+
+  async banPubkey(input: BanPubkeyInput): Promise<BanPubkeyResult> {
+    const pubkey = normalizePubkey(input.pubkey);
+    if (!pubkey) throw new ModerationInputError("Expected a 64-character hex pubkey or an npub");
+    const reason = input.reason ?? null;
+    if (reason !== null && !(BAN_CATEGORIES as readonly string[]).includes(reason)) throw new ModerationInputError(`Unknown ban reason "${reason}"`);
+    const content = input.content ?? "ban";
+    const scope = input.scope ?? "unique";
+    if (!["keep", "remove", "ban"].includes(content)) throw new ModerationInputError("Unknown content action");
+    if (!["unique", "all"].includes(scope)) throw new ModerationInputError("Unknown ownership scope");
+    await this.database.upsertBannedPubkey({ pubkey, reason, note: input.note?.trim() || null });
+    this.bannedPubkeys.add(pubkey);
+
+    const result: BanPubkeyResult = { pubkey, removedOwnership: 0, deleted: [], banned: [], skipped: [], skippedCount: 0 };
+    if (content !== "keep") {
+      const { affected, skipped } = await this.database.listUserContent(pubkey, scope);
+      result.skipped = skipped.items;
+      result.skippedCount = skipped.total;
+      if (content === "ban") {
+        await this.database.upsertBannedBlobs(affected.map((sha256) => ({ sha256, category: reason ?? "other", note: input.note?.trim() || null })));
+        result.banned = affected;
+      } else {
+        for (const hash of affected) {
+          if (await this.removeContent(hash)) result.deleted.push(hash);
+        }
       }
-    } catch (err) {
-      console.error("[moderation] Unexpected worker error:", err);
     }
-    schedule(hadWork ? 100 : moderation.pollIntervalMs);
-  };
-
-  if (moderation.enabled) {
-    enqueueExistingMedia(db)
-      .then((queued) => {
-        if (queued > 0) console.log(`[moderation] queued ${queued} existing public media blob(s)`);
-      })
-      .catch((err) => console.warn("[moderation] Failed to queue existing media:", err));
-    schedule(0);
+    console.log(
+      `[moderation] Banned pubkey ${pubkey} (content=${content}, scope=${scope}, banned=${result.banned.length}, deleted=${result.deleted.length}, skipped=${result.skippedCount})`,
+    );
+    return result;
   }
 
-  return {
-    runOnce: () => runModerationOnce(db, storage, moderation, options),
-    stop() {
-      stopped = true;
-      if (timeout !== undefined) clearTimeout(timeout);
-    },
-  };
+  async unbanPubkey(pubkey: string): Promise<boolean> {
+    const hex = normalizePubkey(pubkey);
+    if (!hex) throw new ModerationInputError("Expected a 64-character hex pubkey or an npub");
+    this.bannedPubkeys.delete(hex);
+    return await this.database.deleteBannedPubkey(hex);
+  }
+
+  getBannedPubkey(pubkey: string): Promise<BannedPubkeyRecord | null> {
+    return this.database.getBannedPubkey(pubkey);
+  }
+
+  listBannedPubkeys(query: PageQuery): Promise<Page<BannedPubkeyRecord>> {
+    return this.database.listBannedPubkeys(query);
+  }
+
+  // --- Blob bans ---
+
+  /**
+   * Ban a hash and its related media, retaining stored files, ownership, and reports.
+   */
+  async banBlob(input: BanBlobInput): Promise<BanBlobResult> {
+    if (!HEX64_RE.test(input.sha256)) throw new ModerationInputError("Expected a 64-character lowercase hex SHA-256");
+    if (!(BAN_CATEGORIES as readonly string[]).includes(input.category)) throw new ModerationInputError(`Unknown ban category "${input.category}"`);
+    const note = input.note?.trim() || null;
+    // Collect relations before deleting anything: deleting a blob cascades its relation rows.
+    const hashes = [input.sha256, ...await this.database.getRelatedHashes(input.sha256)];
+    await this.database.upsertBannedBlobs(hashes.map((sha256) => ({ sha256, category: input.category, note })));
+
+    console.log(`[moderation] Banned blob ${input.sha256} (${input.category}) and ${hashes.length - 1} related hash(es)`);
+    return { banned: hashes, deleted: [], reportsResolved: 0 };
+  }
+
+  /** Keep the ban and reports. Delete storage first so failed cleanup remains retryable. */
+  async deleteBannedContent(sha256: string): Promise<boolean> {
+    if (!HEX64_RE.test(sha256)) throw new ModerationInputError("Expected a 64-character lowercase hex SHA-256");
+    if (!(await this.database.isBlobBanned(sha256))) return false;
+    await this.removeContent(sha256);
+    return true;
+  }
+
+  async cleanupBannedContent(): Promise<number> {
+    let deleted = 0;
+    for (;;) {
+      const hashes = await this.database.listStoredBannedHashes(200);
+      if (!hashes.length) return deleted;
+      for (const hash of hashes) {
+        if (await this.removeContent(hash)) deleted++;
+      }
+    }
+  }
+
+  /**
+   * Remove a stored blob for every owner, with the generated thumbnails that no owner or
+   * other stored blob still uses. Records go before files; storage failures are logged.
+   * Returns the hashes whose records were removed (the blob and its thumbnails); none when
+   * the hash has no record.
+   */
+  purgeStored(sha256: string): Promise<string[]> {
+    return withBlobMutation(this.db, () => removeStoredBlob(this.database, this.storage, sha256));
+  }
+
+  private async removeContent(sha256: string): Promise<boolean> {
+    const blob = await this.database.getBlob(sha256);
+    if (!blob) return false;
+    await this.storage.remove(sha256, mimeToExt(blob.type));
+    return await this.database.deleteBlob(sha256);
+  }
+
+  /** Lift a blob ban (this hash only), restoring public access to retained files. */
+  unbanBlob(sha256: string): Promise<boolean> {
+    return this.database.deleteBannedBlob(sha256);
+  }
+
+  getBannedBlob(sha256: string): Promise<BannedBlobRecord | null> {
+    return this.database.getBannedBlob(sha256);
+  }
+
+  listBannedBlobs(query: PageQuery & { category?: string }): Promise<Page<ListedBannedBlobRecord>> {
+    return this.database.listBannedBlobs(query);
+  }
 }

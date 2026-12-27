@@ -1,4 +1,6 @@
 import { checkPhysicalCapacity, saveBlob, StoragePolicyError, withBlobMutation } from "../quota/storage.ts";
+import { isPubkeyBlocked } from "../utils/pubkeys.ts";
+import { maybeEnqueueModeration } from "../moderation/background.ts";
 import { Hono } from "@hono/hono";
 import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
@@ -6,8 +8,7 @@ import { crypto as stdCrypto } from "@std/crypto";
 import { encodeHex } from "@std/encoding/hex";
 import { extension as extFromMime, typeByExtension } from "@std/media-types";
 import { ulid } from "@std/ulid";
-import { getBlob, getMediaDerivative, getMediaThumbnail, hasBlob, insertBlobRecord, insertMediaDerivative, insertMediaThumbnail } from "../db/blobs.ts";
-import { maybeEnqueueModeration } from "../moderation/service.ts";
+import { getBlob, getMediaDerivative, getMediaThumbnail, insertBlobRecord, insertMediaDerivative, insertMediaThumbnail } from "../db/blobs.ts";
 import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { debug } from "../middleware/debug.ts";
@@ -17,12 +18,16 @@ import { extractDimensions } from "../optimize/dimensions.ts";
 import { createThumbnail } from "../optimize/thumbnail.ts";
 import { getFileRule } from "../prune/rules.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
+import { withBlobLock, withBlobLocks } from "../storage/blob-lock.ts";
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
-import { isPubkeyBlocked } from "../utils/pubkeys.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
-import { byteCapGuard } from "../utils/streams.ts";
+import { BODY_IDLE_TIMEOUT_ERROR, byteCapGuard, withBodyDeadline } from "../utils/streams.ts";
+import { mediaGate } from "../optimize/limits.ts";
 import type { Config } from "../config/schema.ts";
+import type { ServerRuntime } from "../runtime.ts";
+import type { ModerationService } from "../moderation/service.ts";
+import { BLOB_BLOCKED_REASON, isAuthPubkeyBanned, rejectBannedPubkey, rejectBlockedBlob } from "./moderation-guard.ts";
 
 interface BlobDescriptor {
   url: string;
@@ -134,6 +139,7 @@ async function storePreparedThumbnail(
   opts: {
     db: Client;
     storage: IBlobStorage;
+    moderation: ModerationService;
     config: Config;
     thumbnail: PreparedThumbnail;
     parentSha256: string;
@@ -141,51 +147,36 @@ async function storePreparedThumbnail(
     baseUrl: string;
   },
 ): Promise<Nip94Tag> {
-  await withBlobMutation(opts.db, async () => {
-    if (!(await getBlob(opts.db, opts.parentSha256))) {
-      throw new Error("Media parent was removed");
-    }
-    await checkPhysicalCapacity(
-      opts.db,
-      opts.config,
-      opts.thumbnail.sha256,
-      opts.thumbnail.size,
-    );
-    const existing = await getBlob(opts.db, opts.thumbnail.sha256);
-    if (!existing) {
-      await opts.storage.commitFile(
-        opts.thumbnail.path,
-        opts.thumbnail.sha256,
-        opts.thumbnail.ext,
-      );
-    } else {
-      await Deno.remove(opts.thumbnail.path).catch(() => {});
-    }
-    try {
-      await insertBlobRecord(opts.db, {
-        sha256: opts.thumbnail.sha256,
-        size: opts.thumbnail.size,
-        type: opts.thumbnail.type,
-        uploaded: opts.now,
-        nip94: optionalNip94Tags({ dim: opts.thumbnail.dim }),
-      });
-    } catch (err) {
-      if (!existing) {
-        await opts.storage.remove(opts.thumbnail.sha256, opts.thumbnail.ext)
-          .catch((error) => console.warn("Failed to remove unindexed thumbnail:", error));
+  // A thumbnail that is itself banned is skipped (the caller removes the file).
+  if (await opts.moderation.isHashBanned(opts.thumbnail.sha256)) {
+    throw new Error(`thumbnail ${opts.thumbnail.sha256} is banned`);
+  }
+  // One stored file per hash. Thumbnail bytes that are already stored (for example uploaded
+  // through /upload under another type) are linked, not committed a second time.
+  const existing = await withBlobLocks(opts.db, [opts.parentSha256, opts.thumbnail.sha256], () =>
+    withBlobMutation(opts.db, async () => {
+      if (!await getBlob(opts.db, opts.parentSha256)) throw new Error("Thumbnail parent was deleted during processing");
+      const stored = await getBlob(opts.db, opts.thumbnail.sha256);
+      if (!stored) {
+        await checkPhysicalCapacity(opts.db, opts.config, opts.thumbnail.sha256, opts.thumbnail.size);
+        await opts.storage.commitFile(opts.thumbnail.path, opts.thumbnail.sha256, opts.thumbnail.ext);
+        await insertBlobRecord(opts.db, {
+          sha256: opts.thumbnail.sha256,
+          size: opts.thumbnail.size,
+          type: opts.thumbnail.type,
+          uploaded: opts.now,
+          nip94: optionalNip94Tags({ dim: opts.thumbnail.dim }),
+        });
       }
-      throw err;
-    }
-    await insertMediaThumbnail(
-      opts.db,
-      opts.parentSha256,
-      opts.thumbnail.sha256,
-    );
-  });
+      await insertMediaThumbnail(opts.db, opts.parentSha256, opts.thumbnail.sha256);
+      return stored;
+    }));
+  // Callers null their reference after a successful return, so the uncommitted file goes here.
+  if (existing) await Deno.remove(opts.thumbnail.path).catch(() => {});
 
   return [
     "thumb",
-    getBlobUrl(opts.thumbnail.sha256, opts.thumbnail.type, opts.baseUrl),
+    getBlobUrl(opts.thumbnail.sha256, existing ? existing.type : opts.thumbnail.type, opts.baseUrl),
     opts.thumbnail.sha256,
   ];
 }
@@ -194,6 +185,7 @@ async function createAndStoreThumbnail(
   opts: {
     db: Client;
     storage: IBlobStorage;
+    moderation: ModerationService;
     inputPath: string;
     inputType: string | null;
     parentSha256: string;
@@ -215,6 +207,7 @@ async function createAndStoreThumbnail(
       db: opts.db,
       storage: opts.storage,
       config: opts.config,
+      moderation: opts.moderation,
       thumbnail,
       parentSha256: opts.parentSha256,
       now: opts.now,
@@ -236,12 +229,13 @@ export function buildMediaRouter(
   db: Client,
   storage: IBlobStorage,
   config: Config,
+  runtime: ServerRuntime,
 ): Hono<{ Variables: BlossomVariables }> {
   const app = new Hono<{ Variables: BlossomVariables }>();
 
   // Hono does not support HEAD-only routes directly; register as GET and
   // the framework strips the body automatically for HEAD requests.
-  app.get("/media", (ctx) => {
+  app.get("/media", async (ctx) => {
     if (!config.media.enabled) {
       return errorResponse(
         ctx,
@@ -261,10 +255,17 @@ export function buildMediaRouter(
       }
     }
 
-    if (
-      isPubkeyBlocked(ctx.get("auth")?.pubkey, config.upload.blockedPubkeys)
-    ) {
+    if (isPubkeyBlocked(ctx.get("auth")?.pubkey, config.upload.blockedPubkeys)) {
+      await ctx.req.raw.body?.cancel();
       return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
+    }
+    if (isAuthPubkeyBanned(ctx, runtime.moderation)) {
+      return rejectBannedPubkey(ctx);
+    }
+
+    const xSha256 = ctx.req.header("x-sha-256")?.toLowerCase();
+    if (xSha256 && /^[0-9a-f]{64}$/.test(xSha256) && (await runtime.moderation.isHashBanned(xSha256))) {
+      return rejectBlockedBlob(ctx);
     }
 
     if (getPool().available === 0) {
@@ -273,6 +274,10 @@ export function buildMediaRouter(
         503,
         "Server busy. All upload workers are occupied. Try again shortly.",
       );
+    }
+
+    if (!mediaGate.available) {
+      return errorResponse(ctx, 503, "Server busy. Media processing capacity is full.");
     }
 
     const xContentLength = ctx.req.header("x-content-length") ??
@@ -294,7 +299,7 @@ export function buildMediaRouter(
       const mimeType = xContentType.split(";")[0].trim();
       const mimeRule = getFileRule(
         { mimeType, pubkey: ctx.get("auth")?.pubkey },
-        config.storage.rules,
+        runtime.rules.current(),
         config.media.requirePubkeyInRule,
       );
       if (!mimeRule) {
@@ -323,6 +328,7 @@ export function buildMediaRouter(
     // Track temp paths for cleanup on error
     let tmpPath: string | null = null;
     let optimizedTmpPath: string | null = null;
+    let releaseProcessing: (() => void) | null = null;
 
     try {
       if (!config.media.enabled) {
@@ -350,19 +356,19 @@ export function buildMediaRouter(
         auth = ctx.get("auth");
       }
 
-      if (isPubkeyBlocked(auth?.pubkey, config.upload.blockedPubkeys)) {
-        await ctx.req.raw.body?.cancel();
-        debug(
-          debugPrefix,
-          `rejected: blocked pubkey=${auth?.pubkey.slice(0, 8)}`,
-        );
-        return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
-      }
-
       debug(
         debugPrefix,
         `PUT /media — pubkey=${auth?.pubkey?.slice(0, 8) ?? "anon"}`,
       );
+
+      if (isPubkeyBlocked(ctx.get("auth")?.pubkey, config.upload.blockedPubkeys)) {
+        await ctx.req.raw.body?.cancel();
+        return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
+      }
+      if (isAuthPubkeyBanned(ctx, runtime.moderation)) {
+        debug(debugPrefix, "rejected: pubkey is banned");
+        return rejectBannedPubkey(ctx);
+      }
 
       const contentLengthHeader = ctx.req.header("content-length");
       if (!contentLengthHeader) {
@@ -399,7 +405,7 @@ export function buildMediaRouter(
       const mimeType = contentType.split(";")[0].trim();
       const mimeRule = getFileRule(
         { mimeType, pubkey: auth?.pubkey },
-        config.storage.rules,
+        runtime.rules.current(),
         config.media.requirePubkeyInRule,
       );
       if (!mimeRule) {
@@ -429,6 +435,12 @@ export function buildMediaRouter(
         return errorResponse(ctx, 400, "Invalid X-SHA-256 header format");
       }
 
+      // A declared input hash with a local ban is rejected before any body bytes are read.
+      if (xSha256 && (await runtime.moderation.isHashBanned(xSha256))) {
+        debug(debugPrefix, `rejected: declared hash is banned — ${xSha256.slice(0, 8)}`);
+        return rejectBlockedBlob(ctx);
+      }
+
       const body = ctx.req.raw.body;
       if (!body) {
         debug(debugPrefix, "rejected: empty request body");
@@ -446,6 +458,11 @@ export function buildMediaRouter(
         );
       }
 
+      releaseProcessing = mediaGate.tryAcquire();
+      if (!releaseProcessing) {
+        await body.cancel();
+        return errorResponse(ctx, 503, "Server busy. Media processing capacity is full.");
+      }
       const session = await storage.beginWrite(contentLength);
       tmpPath = session.tmpPath;
       debug(
@@ -454,8 +471,15 @@ export function buildMediaRouter(
       );
 
       // Stream-side size cap — the Content-Length gate above only validates
-      // the DECLARED size; a client can lie and stream more.
-      const cappedBody = body.pipeThrough(byteCapGuard(config.media.maxSize));
+      // the DECLARED size; a client can lie and stream more. A no-progress bound
+      // sits beside it (upload.bodyIdleTimeout governs both direct upload routes,
+      // as upload.workers does): a client that stops sending must not hold its slot.
+      const { bodyIdleTimeout } = config.upload;
+      const stalledReason = `Request body stalled: no data received for ${bodyIdleTimeout}ms`;
+      const cappedBody = withBodyDeadline(body, {
+        idleMs: bodyIdleTimeout,
+        idleReason: stalledReason,
+      }).pipeThrough(byteCapGuard(config.media.maxSize));
 
       const jobPromise = pool.dispatch(
         cappedBody,
@@ -502,6 +526,7 @@ export function buildMediaRouter(
             `File too large. Maximum allowed size is ${config.media.maxSize} bytes`,
           );
         }
+        if (msg.includes(BODY_IDLE_TIMEOUT_ERROR)) return errorResponse(ctx, 408, stalledReason);
         return errorResponse(ctx, 400, msg);
       }
 
@@ -532,23 +557,36 @@ export function buildMediaRouter(
         }
       }
 
+      // Moderation: the input hash.
+      if (await runtime.moderation.isHashBanned(originalHash)) {
+        debug(debugPrefix, `rejected: input blob is banned — ${originalHash.slice(0, 8)}`);
+        return errorResponse(ctx, 403, BLOB_BLOCKED_REASON);
+      }
+
       const existingOptimizedHash = await getMediaDerivative(db, originalHash);
       if (existingOptimizedHash) {
         debug(
           debugPrefix,
           `dedup hit (derivative) — optimizedHash=${existingOptimizedHash.slice(0, 8)}`,
         );
-        const existing = await getBlob(db, existingOptimizedHash);
+        // The lease covers the re-read and the ownership grant, so a DELETE or prune of the
+        // optimized blob in this process cannot remove the row and its file in between and leave
+        // a re-created row without its file. A row that is already gone is re-optimized below.
+        const stagedPath = tmpPath;
+        const existing = await withBlobLock(
+          db,
+          existingOptimizedHash,
+          async () => {
+            const stored = await getBlob(db, existingOptimizedHash);
+            if (!stored) return null;
+            await Deno.remove(stagedPath).catch(() => {});
+            tmpPath = null;
+            await saveBlob(db, storage, config, stored, auth?.pubkey);
+            maybeEnqueueModeration(db, config.moderation, stored, auth?.pubkey ?? "anonymous");
+            return stored;
+          },
+        );
         if (existing) {
-          await Deno.remove(tmpPath).catch(() => {});
-          tmpPath = null;
-          await saveBlob(db, storage, config, existing, auth?.pubkey);
-          maybeEnqueueModeration(
-            db,
-            config.moderation,
-            existing,
-            auth?.pubkey ?? "anonymous",
-          );
           const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
           const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
           const type = existing.type ?? "application/octet-stream";
@@ -628,68 +666,76 @@ export function buildMediaRouter(
 
       const optimizedMime = detectOptimizedMime(optPath);
 
-      if (await hasBlob(db, optimizedHash)) {
+      // Moderation: the optimized output.
+      if (await runtime.moderation.isHashBanned(optimizedHash)) {
+        debug(debugPrefix, `rejected: optimized blob is banned — ${optimizedHash.slice(0, 8)}`);
+        return errorResponse(ctx, 403, BLOB_BLOCKED_REASON);
+      }
+
+      // One lookup for existence and descriptor data, under the hash's lease: a DELETE or prune of
+      // the optimized blob in this process cannot remove the row and its file between the re-read and
+      // the ownership grant and leave a re-created row without its file. Only the re-read, the mapping
+      // and the grant are leased, because the thumbnail step below takes leases of its own. A row that
+      // is already gone falls through and the optimized bytes are committed below.
+      const existing = await withBlobLock(db, optimizedHash, async () => {
+        const stored = await getBlob(db, optimizedHash);
+        if (!stored) return null;
+        // Record the original→optimized mapping even on dedup
+        await insertMediaDerivative(db, originalHash, optimizedHash);
+        await saveBlob(db, storage, config, stored, auth?.pubkey);
+        maybeEnqueueModeration(db, config.moderation, stored, auth?.pubkey ?? "anonymous");
+        return stored;
+      });
+      if (existing) {
         debug(
           debugPrefix,
           `dedup hit (optimized blob) — ${optimizedHash.slice(0, 8)}`,
         );
-        const existing = await getBlob(db, optimizedHash);
-        if (existing) {
-          await saveBlob(db, storage, config, existing, auth?.pubkey);
-          await insertMediaDerivative(db, originalHash, optimizedHash);
-          maybeEnqueueModeration(
+        const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
+        let thumbnailTag = await getThumbnailTag(
+          db,
+          existing.sha256,
+          baseUrl,
+        );
+        if (!thumbnailTag) {
+          thumbnailTag = await createAndStoreThumbnail({
             db,
-            config.moderation,
-            existing,
-            auth?.pubkey ?? "anonymous",
-          );
-          const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-          let thumbnailTag = await getThumbnailTag(
-            db,
-            existing.sha256,
+            storage,
+            moderation: runtime.moderation,
+            inputPath: optPath,
+            inputType: existing.type,
+            parentSha256: existing.sha256,
+            now: Math.floor(Date.now() / 1000),
+            config,
             baseUrl,
-          );
-          if (!thumbnailTag) {
-            thumbnailTag = await createAndStoreThumbnail({
-              db,
-              storage,
-              inputPath: optPath,
-              inputType: existing.type,
-              parentSha256: existing.sha256,
-              now: Math.floor(Date.now() / 1000),
-              config,
-              baseUrl,
-              debugPrefix,
-            });
-          }
-          await Deno.remove(optPath).catch(() => {});
-          optimizedTmpPath = null;
-          const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
-          const type = existing.type ?? "application/octet-stream";
-          return ctx.json(
-            {
+            debugPrefix,
+          });
+        }
+        await Deno.remove(optPath).catch(() => {});
+        optimizedTmpPath = null;
+        const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
+        const type = existing.type ?? "application/octet-stream";
+        return ctx.json(
+          {
+            url,
+            sha256: existing.sha256,
+            size: existing.size,
+            type,
+            uploaded: existing.uploaded,
+            nip94: nip94Tags({
               url,
               sha256: existing.sha256,
               size: existing.size,
               type,
-              uploaded: existing.uploaded,
-              nip94: nip94Tags({
-                url,
-                sha256: existing.sha256,
-                size: existing.size,
-                type,
-                tags: [
-                  ...(existing.nip94 ?? []),
-                  ["ox", originalHash],
-                  ...(thumbnailTag ? [thumbnailTag] : []),
-                ],
-              }),
-            } satisfies BlobDescriptor,
-            201,
-          );
-        }
-        await Deno.remove(optPath).catch(() => {});
-        optimizedTmpPath = null;
+              tags: [
+                ...(existing.nip94 ?? []),
+                ["ox", originalHash],
+                ...(thumbnailTag ? [thumbnailTag] : []),
+              ],
+            }),
+          } satisfies BlobDescriptor,
+          201,
+        );
       }
 
       const optimizedType = optimizedMime !== "application/octet-stream" ? optimizedMime : null;
@@ -709,38 +755,27 @@ export function buildMediaRouter(
       }
 
       const now = Math.floor(Date.now() / 1000);
-      const saved = await saveBlob(
-        db,
-        storage,
-        config,
-        {
-          sha256: optimizedHash,
-          size: optimizedSize,
-          type: optimizedType,
-          uploaded: now,
-          nip94: optionalNip94Tags({ dim, originalSha256: originalHash }),
-        },
-        auth?.pubkey,
-        {
-          commit: (ext) => storage.commitFile(optPath, optimizedHash, ext),
-          discard: () => Deno.remove(optPath).catch(() => {}),
-        },
-      ).catch(async (err) => {
-        if (preparedThumbnail) {
-          await Deno.remove(preparedThumbnail.path).catch(() => {});
-        }
+      const saved = await withBlobLock(db, optimizedHash, async () => {
+        const result = await saveBlob(
+          db,
+          storage,
+          config,
+          { sha256: optimizedHash, size: optimizedSize, type: optimizedType, uploaded: now, nip94: optionalNip94Tags({ dim, originalSha256: originalHash }) },
+          auth?.pubkey,
+          {
+            commit: (ext) => storage.commitFile(optPath, optimizedHash, ext),
+            discard: () => Deno.remove(optPath),
+          },
+        );
+        await insertMediaDerivative(db, originalHash, optimizedHash);
+        return result;
+      }).catch(async (err) => {
+        if (preparedThumbnail) await Deno.remove(preparedThumbnail.path).catch(() => {});
         throw err;
       });
       optimizedTmpPath = null;
       const blobRecord = saved.blob;
-      maybeEnqueueModeration(
-        db,
-        config.moderation,
-        blobRecord,
-        auth?.pubkey ?? "anonymous",
-      );
-      await insertMediaDerivative(db, originalHash, optimizedHash);
-
+      maybeEnqueueModeration(db, config.moderation, blobRecord, auth?.pubkey ?? "anonymous");
       const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
       let thumbnailTag: Nip94Tag | null = null;
       if (preparedThumbnail) {
@@ -749,6 +784,7 @@ export function buildMediaRouter(
           thumbnailTag = await storePreparedThumbnail({
             db,
             storage,
+            moderation: runtime.moderation,
             config,
             thumbnail: thumbnailToStore,
             parentSha256: optimizedHash,
@@ -788,15 +824,16 @@ export function buildMediaRouter(
             ],
           }),
         } satisfies BlobDescriptor,
-        201,
+        saved.existed ? 200 : 201,
       );
     } catch (err) {
-      // Global catch: clean up any remaining temp files
-      if (tmpPath) await Deno.remove(tmpPath).catch(() => {});
-      if (optimizedTmpPath) await Deno.remove(optimizedTmpPath).catch(() => {});
       if (err instanceof StoragePolicyError) throw err;
       const msg = err instanceof Error ? err.message : "Internal server error";
       return errorResponse(ctx, 500, msg);
+    } finally {
+      if (tmpPath) await Deno.remove(tmpPath).catch(() => {});
+      if (optimizedTmpPath) await Deno.remove(optimizedTmpPath).catch(() => {});
+      releaseProcessing?.();
     }
   });
 

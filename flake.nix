@@ -40,8 +40,12 @@
           ./deno.json
           ./deno.lock
           ./tailwind.config.js
-          ./src
+          (nixpkgs.lib.fileset.fromSource (nixpkgs.lib.cleanSourceWith {
+            src = ./src;
+            filter = path: _type: builtins.baseNameOf path != "node_modules";
+          }))
           ./public/favicon.ico
+          ./public/admin.js
         ];
       };
     in
@@ -85,9 +89,6 @@
         _system: pkgs: {
           default = pkgs.mkShell {
             packages = [
-              # Deno runtime selection — warns when nixpkgs ships a Deno that
-              # still trusts the certificate roots affected by the October 2026
-              # intermediate CA key compromise. See nix/deno.nix.
               (import ./nix/deno.nix { inherit pkgs; }).deno
             ]
             ++ [ pkgs.ffmpeg ];

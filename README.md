@@ -14,7 +14,7 @@ hash. Built with [Deno 2](https://deno.com), [Hono](https://hono.dev), and [LibS
 - **BUD-09** — Blob reports (`PUT /report`) accepting NIP-56 kind:1984 events
 - **BUD-11** — Nostr-signed event authentication (kind 24242)
 - Zero-copy streaming uploads — no body buffering, SHA-256 computed in a dedicated worker pool
-- Content-addressed deduplication — re-uploading an existing hash skips the write
+- Content-addressed deduplication — re-uploading an existing hash skips the write; the body is hashed before ownership is granted
 - Configurable storage retention rules with MIME-type glob patterns and per-pubkey scoping
 - Automatic prune loop — expired blobs are removed on a configurable timer
 - Local filesystem and S3-compatible storage backends
@@ -49,6 +49,9 @@ The server listens on port `3000` by default. Blob data and the SQLite database 
 read-only from the host.
 
 ## Quick Start — From Source
+
+Set `DENO_NO_PACKAGE_JSON=1` for Deno commands in this checkout to keep the StartOS build tools out of the server lockfile. Video thumbnails require FFmpeg with
+WebP support.
 
 ```sh
 # 1. Clone the repo
@@ -153,6 +156,19 @@ S3_SECRET_KEY=secret
 This works with runtime paths produced by secret managers such as sops-nix or agenix. The module defaults to `127.0.0.1:3000` and keeps the firewall closed,
 which is suitable when running behind a reverse proxy.
 
+The server package defaults to Deno from Blossom's locked Nixpkgs input. To use Deno from your NixOS configuration's package set, override the service package
+in a module that takes `pkgs`:
+
+```nix
+services.blossom-server.package =
+  blossom-server.packages.${pkgs.stdenv.hostPlatform.system}.blossom-server.override {
+    deno = pkgs.deno;
+    denoDepsHash = pkgs.lib.fakeHash; # Replace with the hash reported by the first build.
+  };
+```
+
+The override uses the selected Deno for both the server runtime and its dependency cache. The prebuilt browser assets continue to use the flake's Deno.
+
 For a complete, runnable example, see the [NixOS VM guide](nix/VM-EXAMPLE.md). It builds a QEMU VM from this flake and also shows how to activate the same
 configuration on an existing NixOS host with `nixos-rebuild`.
 
@@ -164,10 +180,11 @@ deno task start /etc/blossom/config.yml
 
 ## StartOS Package
 
-The repository includes a native StartOS package wrapper built with `@start9labs/start-sdk` 3.0.3. The package uses local blob storage, exposes the landing page
-and admin dashboard as StartOS interfaces, renders configuration through StartOS actions, and includes the complete `main` volume in backups.
+The repository includes a native StartOS package wrapper built with `@start9labs/start-sdk` 5.0.1. It requires StartOS 0.4.3 or newer. The package uses local
+blob storage, exposes the landing page and admin dashboard as StartOS interfaces, renders configuration through StartOS actions, and includes the complete
+`main` volume in backups.
 
-Building requires Node.js 22.23.4, 24.22.1, or 26.12.1 or newer, Docker, `jq`, and Start CLI 1.1.0 or newer. The repository must be inside a StartOS packaging
+Building requires Node.js 22.23.4, 24.22.1, or 26.12.1 or newer, Docker, `jq`, and Start CLI 3.0.0 or newer. The repository must be inside a StartOS packaging
 workspace; initialize the directory that contains this repository first:
 
 ```sh
@@ -196,37 +213,38 @@ Compose example and NixOS module enable this safeguard automatically; direct sou
 
 ### Key Options
 
-| Key                          | Default          | Description                                                                                                            |
-| ---------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `port`                       | `3000`           | TCP port to listen on                                                                                                  |
-| `host`                       | `0.0.0.0`        | Bind interface (`127.0.0.1` for loopback-only behind a proxy)                                                          |
-| `publicDomain`               | _(Host header)_  | Bare hostname this server is publicly reachable at, used in blob URLs and BUD-11 server-tag validation (no `https://`) |
-| `database.path`              | `data/sqlite.db` | Local SQLite database path                                                                                             |
-| `database.url`               | —                | Remote libSQL/Turso URL (`libsql://your-db.turso.io` or `http://localhost:8080`)                                       |
-| `storage.backend`            | `local`          | Storage backend: `local` or `s3`                                                                                       |
-| `storage.local.dir`          | `./data/blobs`   | Directory for blob files (local backend)                                                                               |
-| `storage.removeWhenNoOwners` | `false`          | Delete blobs with no owners on each prune cycle, regardless of expiry rules                                            |
-| `upload.enabled`             | `true`           | Enable `PUT /upload`                                                                                                   |
-| `upload.requireAuth`         | `true`           | Require Nostr auth for uploads                                                                                         |
-| `upload.maxSize`             | `2147483648`     | Maximum upload size in bytes (2 GB)                                                                                    |
-| `upload.workers`             | `0`              | Upload worker threads (0 = one per CPU core)                                                                           |
-| `upload.requirePubkeyInRule` | `false`          | Reject uploads unless the uploader's pubkey appears in a storage rule                                                  |
-| `upload.blockedPubkeys`      | `[]`             | Npubs or hex pubkeys blocked from `/upload`, `/mirror`, and `/media` while reads and owner deletes remain available    |
-| `mirror.enabled`             | `true`           | Enable `PUT /mirror` (BUD-04)                                                                                          |
-| `mirror.connectTimeout`      | `30000`          | Timeout (ms) to connect to the origin; 0 = no limit                                                                    |
-| `mirror.bodyTimeout`         | `0`              | Timeout (ms) for full body transfer from origin; 0 = no limit                                                          |
-| `delete.requireAuth`         | `true`           | Require Nostr auth for deletes                                                                                         |
-| `list.enabled`               | `false`          | Enable `GET /list/:pubkey` (BUD-02); disabled by default                                                               |
-| `list.requireAuth`           | `false`          | Require Nostr auth for list requests                                                                                   |
-| `list.allowListOthers`       | `true`           | Allow listing blobs belonging to a different pubkey                                                                    |
-| `media.enabled`              | `false`          | Enable `PUT /media` (BUD-05); requires ffmpeg for video                                                                |
-| `media.requirePubkeyInRule`  | `true`           | Reject media uploads unless the uploader's pubkey appears in the matching storage rule                                 |
-| `report.enabled`             | `true`           | Enable `PUT /report` (BUD-09)                                                                                          |
-| `moderation.enabled`         | `false`          | Scan public unencrypted images/videos asynchronously and quarantine explicit content                                   |
-| `landing.enabled`            | `true`           | Enable the landing page at `/`                                                                                         |
-| `landing.title`              | `Blossom Server` | Page title shown in `<title>` and `<h1>`                                                                               |
-| `landing.showStats`          | `true`           | Show blob count, storage usage, and 24-hour upload statistics on the landing page                                      |
-| `dashboard.enabled`          | `false`          | Enable the admin dashboard at `/admin`                                                                                 |
+| Key                               | Default          | Description                                                                                                            |
+| --------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `port`                            | `3000`           | TCP port to listen on                                                                                                  |
+| `host`                            | `0.0.0.0`        | Bind interface (`127.0.0.1` for loopback-only behind a proxy)                                                          |
+| `publicDomain`                    | _(Host header)_  | Bare hostname this server is publicly reachable at, used in blob URLs and BUD-11 server-tag validation (no `https://`) |
+| `database.path`                   | `data/sqlite.db` | Local SQLite database path                                                                                             |
+| `database.url`                    | —                | Remote libSQL/Turso URL (`libsql://your-db.turso.io` or `http://localhost:8080`)                                       |
+| `storage.backend`                 | `local`          | Storage backend: `local` or `s3`                                                                                       |
+| `storage.local.dir`               | `./data/blobs`   | Directory for blob files (local backend)                                                                               |
+| `storage.removeWhenNoOwners`      | `false`          | Delete blobs with no owners on each prune cycle, regardless of expiry rules                                            |
+| `storage.nip05.refreshIntervalMs` | `600000`         | How often (ms) rules with `nip05Domains` re-fetch `/.well-known/nostr.json`; 0 = startup only                          |
+| `storage.nip05.timeoutMs`         | `5000`           | Timeout (ms) for a single `nostr.json` fetch; a failed fetch keeps the previously fetched pubkeys                      |
+| `upload.enabled`                  | `true`           | Enable `PUT /upload`                                                                                                   |
+| `upload.requireAuth`              | `true`           | Require Nostr auth for uploads                                                                                         |
+| `upload.maxSize`                  | `2147483648`     | Maximum upload size in bytes (2 GB)                                                                                    |
+| `upload.workers`                  | `0`              | Upload worker threads (0 = one per CPU core)                                                                           |
+| `upload.requirePubkeyInRule`      | `false`          | Reject uploads unless the uploader's pubkey appears in a storage rule                                                  |
+| `upload.bodyIdleTimeout`          | `60000`          | Timeout (ms) without request-body data before a `PUT /upload` or `PUT /media` is abandoned with `408`; 0 = no limit    |
+| `mirror.enabled`                  | `true`           | Enable `PUT /mirror` (BUD-04)                                                                                          |
+| `mirror.connectTimeout`           | `30000`          | Timeout (ms) to connect to the origin; 0 = no limit                                                                    |
+| `mirror.bodyIdleTimeout`          | `60000`          | Timeout (ms) without body data from the origin before the mirror is abandoned with `502`; 0 = no limit                 |
+| `mirror.bodyTimeout`              | `0`              | Timeout (ms) for the full body transfer from the origin; 0 = no total limit                                            |
+| `delete.requireAuth`              | `true`           | Require Nostr auth for deletes                                                                                         |
+| `list.enabled`                    | `false`          | Enable `GET /list/:pubkey` (BUD-02); disabled by default                                                               |
+| `list.requireAuth`                | `false`          | Require Nostr auth for list requests                                                                                   |
+| `list.allowListOthers`            | `true`           | Allow listing blobs belonging to a different pubkey                                                                    |
+| `media.enabled`                   | `false`          | Enable `PUT /media` (BUD-05); requires ffmpeg for video                                                                |
+| `media.requirePubkeyInRule`       | `true`           | Reject media uploads unless the uploader's pubkey appears in the matching storage rule                                 |
+| `report.enabled`                  | `true`           | Enable `PUT /report` (BUD-09)                                                                                          |
+| `landing.enabled`                 | `true`           | Enable the landing page at `/`                                                                                         |
+| `landing.title`                   | `Blossom Server` | Page title shown in `<title>` and `<h1>`                                                                               |
+| `dashboard.enabled`               | `false`          | Enable the admin dashboard at `/admin`                                                                                 |
 
 For all options with inline documentation, see [`config.example.yml`](config.example.yml).
 
@@ -240,9 +258,12 @@ listing, or deleting blobs they already own.
 
 `moderation` runs after upload completion, so model inference never delays the upload response. Only blobs stored as `image/*` or `video/*` are eligible;
 `application/octet-stream`, non-media content, and media carrying a NIP-94 encryption marker pass through unscanned. The included local NudeNet scanner
-quarantines matches by default, which makes the blob return 404 from public GET/HEAD until an admin approves it in `/admin/moderation` or deletes it. Set
+quarantines matches by default, which makes the blob return 404 from public GET/HEAD until an admin approves it in `/admin/scanner` or deletes it. Set
 `moderation.onFlag: delete` only when automatic permanent deletion is desired. Existing eligible blobs are queued when the server starts, and video moderation
 samples evenly spaced frames rather than downloading or scanning every frame.
+
+Media processing also enforces fixed concurrency, pixel, frame, duration and subprocess budgets. See [media processing limits](docs/media-security.md) for
+supported containers, rejection behavior and deployment isolation recommendations.
 
 ### S3 Storage Backend
 
@@ -292,6 +313,26 @@ storage:
       expiration: 1 week
 ```
 
+Together with `upload.requirePubkeyInRule: true`, pubkey-scoped rules turn the server into a closed/invite-only one: only pubkeys named in some rule may upload.
+Instead of (or in addition to) listing pubkeys by hand, a rule can name NIP-05 domains — every pubkey published in the domain's `/.well-known/nostr.json` is
+added to the rule's allowlist, fetched at startup and refreshed every `storage.nip05.refreshIntervalMs` (default 10 minutes), so new members need no server
+restart:
+
+```yaml
+upload:
+  requirePubkeyInRule: true
+storage:
+  rules:
+    - type: "*"
+      expiration: 1 year
+      nip05Domains: ["example.org"]
+```
+
+A failed refresh keeps the previously fetched pubkeys; a domain that has never been fetched successfully grants nothing. A rule with `nip05Domains` is always
+pubkey-scoped, even while its fetched list is still empty, so it never matches everyone. Removing a name from `nostr.json` revokes that user's upload access on
+the next refresh and moves their existing blobs to the next matching rule for retention. Domains can also be edited per rule in the admin console; a newly added
+domain is fetched immediately. Fetched members are kept in memory only and never written to the rules.
+
 ## Authentication (BUD-11)
 
 All authenticated endpoints expect a Nostr-signed event in the `Authorization` header:
@@ -334,7 +375,7 @@ Example event (before signing):
 | `HEAD`   | `/:sha256[.ext]` | Optional   | Same as GET without the body.                                                                                                                         |
 | `PUT`    | `/upload`        | Required\* | Upload a blob. `Content-Length` is required. Returns a `BlobDescriptor`.                                                                              |
 | `HEAD`   | `/upload`        | Required\* | Preflight check (BUD-06). Send `X-Content-Length`, `X-Content-Type`, `X-SHA-256` to verify the server will accept the upload before sending the body. |
-| `DELETE` | `/:sha256`       | Required\* | Delete a blob. The file is removed when the last owner deletes it.                                                                                    |
+| `DELETE` | `/:sha256`       | Required\* | Delete a blob. The file is removed when the last owner deletes it. Generated media thumbnails are only removed together with their parent blob.       |
 | `GET`    | `/list/:pubkey`  | Optional\* | List blobs uploaded by a pubkey. Disabled by default (`list.enabled: false`).                                                                         |
 
 ### Mirror Endpoint (BUD-04)
@@ -342,6 +383,9 @@ Example event (before signing):
 | Method | Path      | Auth       | Description                                                                                    |
 | ------ | --------- | ---------- | ---------------------------------------------------------------------------------------------- |
 | `PUT`  | `/mirror` | Required\* | Fetch a remote blob and store it locally. JSON body: `{ "url": "https://..." }`. SSRF-guarded. |
+
+An origin that sends no data for `mirror.bodyIdleTimeout` (default 60 s) is answered `502` with `X-Reason`, which frees the upload worker slot the mirror was
+holding.
 
 ### Media Endpoint (BUD-05)
 
@@ -394,34 +438,78 @@ manage complimentary grants.
 Enable per-account quotas, renewable protection, and a private storage inventory with optional LNbits checkout. See the
 [operator and client guide](docs/storage-plans.md).
 
+### Moderation
+
+Banning pubkeys and blobs from the admin console, and where bans are enforced, is specified in [`docs/moderation/`](docs/moderation/README.md) for operators and
+for developers of other servers and tools that integrate with this one.
+
 ## Admin Dashboard
 
-Enable the server-rendered admin dashboard (Hono JSX, no separate SPA) to manage blobs, users, rules, and reports:
+Enable the React admin console, served by the existing Hono/Deno application:
 
 ```yaml
 dashboard:
   enabled: true
   username: admin
   password: "" # Auto-generated and logged to stdout on first startup if blank
-  # Nostr relays used to look up kind:0 profiles in the user detail view
-  lookupRelays:
-    - wss://purplepag.es
-    - wss://index.hzrd149.com
-    - wss://indexer.coracle.social
 ```
 
-The dashboard is available at `http://localhost:3000/admin` and is protected by HTTP Basic Auth. It provides pages for:
+The console is available at `http://localhost:3000/admin` and is protected by HTTP Basic Auth. Use **Content**, **Users**, **Reports**, and **Moderation** to
+review uploads, reports, and bans. **Storage plans** manages paid offers and grants. **Media scanner** opens the background review queue at `/admin/scanner`. On
+StartOS, change retention rules in the configuration action so they persist after a restart.
 
-- **Blobs** — browse, search, and force-delete blobs
-- **Users** — list uploaders with Nostr profile metadata lookup
-- **Rules** — view active storage retention rules
-- **Moderation** — review quarantined public media, approve false positives, rescan, or delete content
-- **Reports** — review and dismiss BUD-09 blob reports
+The management backend remains available under `/admin/api`, with read-only content, inventory, and sanitized configuration endpoints, plus blob/user-content
+deletion and report moderation actions. Configuration remains deployment-managed. The obsolete `dashboard.lookupRelays` setting is no longer used.
+
+Build assets with `deno task build:admin` and check the React client with `deno task check:admin`. Client code lives in `src/admin/client/`, API routes in
+`src/admin/server/`, and backend operations in `src/admin/services/`. Browser-safe API types live in `src/admin/contracts/`.
+
+The client is wrapped in TanStack Query's shared provider. Fetch data with `useQuery(adminQueries.summary())` or `useQuery(adminQueries.content(page, search))`,
+importing `adminQueries` from `src/admin/client/api/queries.ts`. Query functions pass cancellation signals to the authenticated API client. Reads stay fresh for
+30 seconds; network/server failures retry twice, while 4xx responses and mutations do not retry. Use `adminQueryKeys` to invalidate related queries after
+mutations. React Query Devtools is available through its floating toggle, initially closed, including in the built admin bundle.
+
+Admin styling uses Tailwind CSS 4 and daisyUI 5. Add Tailwind utilities and daisyUI component classes directly in React components; use semantic theme colors
+such as `bg-base-100`, `text-base-content`, and `btn-primary`. Light and dark themes follow the system preference. The CSS entry point is
+`src/admin/styles/input.css`, with separate pinned build dependencies in that directory. `deno task build:admin` builds both JS and CSS;
+`deno task build:admin:styles` rebuilds only CSS. For live styling work, run `deno task build:admin:styles --watch` alongside the server.
+
+### Browser-side Nostr
+
+The admin uses Applesauce directly: `src/admin/client/nostr/` exports shared `eventStore`, `eventLoader`, `pool`, `accounts`, and `actions` instances.
+`main.tsx` mounts Applesauce's native React providers. Use `applesauce-common` casts with `use$` for reactive Nostr data; TanStack Query owns HTTP admin API
+data. Metadata is fetched directly from relays by the browser.
+
+```tsx
+import { castUser } from "applesauce-common/casts";
+import { use$ } from "applesauce-react/hooks";
+import { eventStore } from "./nostr/event-store.ts";
+
+function UserName({ pubkey }: { pubkey: string }) {
+  const profile = use$(() => castUser(pubkey, eventStore).profile$, [pubkey]);
+  return <span>{profile?.displayName || profile?.name || pubkey.slice(0, 12)}</span>;
+}
+```
+
+Profile reads work anonymously, batch concurrent requests, verify signatures, and share an in-memory cache. Missing metadata returns `undefined` until it is
+available. Default lookup/fallback relays are in `src/admin/client/nostr/relays.ts`; no relay connections or signer prompts occur just from mounting the empty
+shell.
+
+- Create accounts with Applesauce's account classes, e.g. `await ExtensionAccount.fromExtension()` or `ReadonlyAccount.fromPubkey(pubkey)`, then call
+  `accounts.addAccount(account)` and `accounts.setActive(account)`. Observe the selection with `useActiveAccount()`.
+- `NostrConnectSigner.pool` uses the shared relay pool. Use the signer's native NIP-46 methods; close its connection when removing a bunker account.
+- Run actions with `actions` / `useActionRunner()`. Its publish callback uses explicit relays or NIP-65 outboxes with fallback relays and checks relay
+  acceptance.
+- Use `applesauce-common` factories and casts for event-specific behavior. For manual relay reads, use `pool.request` / `pool.subscription` with
+  `mapEventsToStore(eventStore)`; `use$` manages the subscription lifetime in React.
+
+Accounts and cached events currently live only for the browser session; no keys or sessions are persisted. Nostr account selection does not grant or replace
+HTTP Basic Auth access to the admin API.
 
 ## Development
 
 ```sh
-# Build the landing page assets (outputs: public/client.js and public/styles.css)
+# Build landing and admin assets (public/client.js, public/styles.css, public/admin/)
 # Recommended before running `deno task dev` or `deno task start` when the
 # landing page or admin dashboard is enabled. Missing assets produce warnings;
 # blob API routes still start normally.
@@ -445,14 +533,12 @@ deno fmt
 
 ## Migrating from the Legacy Node.js Server
 
-If you have an existing database from the original Node.js blossom-server, the migration script imports all blob metadata atomically:
+If you have an existing database from the original Node.js blossom-server, the migration runs by itself; there is no separate task to run. Start the server with
+`database.path` pointing at the legacy SQLite file (`deno task start`). Before the database is opened, the server detects the legacy schema, moves the file
+aside as a `<file>.bak` backup, and imports all blob metadata into a fresh database with the Deno server's schema, printing its progress.
 
-```sh
-deno task migrate-from-legacy
-```
-
-The script reads the legacy SQLite database, imports all records into the Deno server's schema, and performs an atomic file swap. Blob files on disk are left
-untouched.
+If the imported row counts do not match, the backup is restored and the server exits. A successful migration keeps the backup. Blob files on disk are left
+untouched. Remote databases (`database.url`) are never migrated.
 
 ## License
 

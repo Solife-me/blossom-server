@@ -30,3 +30,6 @@ startos/*.s9pk
 # Ignore generated landing assets — they will be built in the container
 public/client.js
 public/styles.css
+
+public/admin/
+.git/

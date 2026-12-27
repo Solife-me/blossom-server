@@ -1,7 +1,7 @@
 import type { Client } from "@libsql/client";
 import type { Config } from "../config/schema.ts";
-import { type BlobRecord, getBlob, insertBlob, isOwner } from "../db/blobs.ts";
-import { mimeMatchesRule, parseDuration } from "../prune/rules.ts";
+import { type BlobRecord, getBlob, insertBlob, touchBlob } from "../db/blobs.ts";
+import { getGoverningRuleIndex, parseDuration } from "../prune/rules.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
 import { mimeToExt } from "../utils/mime.ts";
 
@@ -344,16 +344,6 @@ export async function saveBlob(
   pubkey: string | undefined,
   options: { mode?: RetentionMode; commit?: (ext: string) => Promise<void>; discard?: () => Promise<unknown> } = {},
 ): Promise<{ blob: BlobRecord; existed: boolean; retention: Retention }> {
-  if (serverStorageLimit(config) === undefined && !config.storagePlans.enabled) {
-    if (options.commit) {
-      await options.commit(mimeToExt(blob.type));
-      await insertBlob(db, blob, pubkey ?? "anonymous");
-    } else if (pubkey && !(await isOwner(db, blob.sha256, pubkey))) {
-      await insertBlob(db, blob, pubkey);
-    }
-    return { blob, existed: !options.commit, retention: retention() };
-  }
-
   // Serialize final admission and storage mutation. Verification and staging run outside this lock.
   return await withBlobMutation(db, async () => {
     const existing = await getBlob(db, blob.sha256);
@@ -367,7 +357,7 @@ export async function saveBlob(
     else await options.discard?.();
 
     try {
-      if (pubkey || !existing) await insertBlob(db, record, owner, decision.newProtection);
+      if (pubkey || !existing) await insertBlob(db, record, owner, undefined, decision.newProtection);
       if (existing && decision.newProtection) {
         await db.execute({
           sql: "UPDATE owners SET protected_until = MAX(COALESCE(protected_until, 0), ?) WHERE blob = ? AND pubkey = ?",
@@ -378,6 +368,7 @@ export async function saveBlob(
       if (!existing && write) await storage.remove(record.sha256, ext).catch((error) => console.error("Failed to remove unindexed blob:", error));
       throw err;
     }
+    if (existing) await touchBlob(db, record.sha256, nowSeconds());
     let effective = decision.protectedUntil;
     if (decision.newProtection) {
       const current = await ownership(db, owner, record.sha256, nowSeconds(), config.storagePlans.freeProtectedBytes);
@@ -404,7 +395,14 @@ function configuredInactivity(expiration: string | undefined): number | null {
   }
 }
 
-export async function listStorageBlobs(db: Client, config: Config, pubkey: string, limit: number, cursor?: { uploaded: number; hash: string }) {
+export async function listStorageBlobs(
+  db: Client,
+  config: Config,
+  pubkey: string,
+  limit: number,
+  cursor?: { uploaded: number; hash: string },
+  rules = config.storage.rules.filter((rule) => rule.enabled !== false),
+) {
   const now = nowSeconds();
   const result = await db.execute({
     sql: `${ACCOUNT_PROTECTION}
@@ -420,9 +418,7 @@ export async function listStorageBlobs(db: Client, config: Config, pubkey: strin
     const type = row.type === null ? null : String(row.type);
     const uploaded = Number(row.uploaded);
     const ownerKeys = String(row.owner_keys).split(",");
-    const rule = config.storage.rules.find((rule) =>
-      mimeMatchesRule(type, rule.type) && (!rule.pubkeys?.length || rule.pubkeys.some((key) => ownerKeys.includes(key)))
-    );
+    const rule = rules[getGoverningRuleIndex({ type, owners: ownerKeys }, rules)];
     const protectedUntil = Number(row.effective_until);
     return {
       sha256: String(row.sha256),
@@ -430,7 +426,7 @@ export async function listStorageBlobs(db: Client, config: Config, pubkey: strin
       type,
       uploaded,
       lastAccessed: Number(row.timestamp ?? uploaded),
-      standardInactivitySeconds: configuredInactivity(rule?.expiration),
+      standardInactivitySeconds: rule?.basis === "uploaded" ? null : configuredInactivity(rule?.expiration),
       ...retention(protectedUntil > now ? protectedUntil : null),
     };
   });

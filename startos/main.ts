@@ -9,8 +9,8 @@ import { i18n } from './i18n'
 import { sdk } from './sdk'
 import { appleSandboxPort, uiPort } from './utils'
 
-export const main = sdk.setupMain(async ({ effects }) =>
-  sdk.Daemons.dynamic(effects, buildDaemons),
+export const main = sdk.setupMain(({ effects }) =>
+  Promise.resolve(sdk.Daemons.dynamic(effects, buildDaemons)),
 )
 
 const buildDaemons: Parameters<typeof sdk.Daemons.dynamic>[1] = async ({
@@ -66,7 +66,7 @@ const buildDaemons: Parameters<typeof sdk.Daemons.dynamic>[1] = async ({
       effects,
       { imageId: 'main' },
       sdk.Mounts.of().mountVolume({
-        volumeId: 'main',
+        volume: sdk.volumes.main,
         subpath: null,
         mountpoint: '/data',
         readonly: false,
@@ -90,7 +90,7 @@ const buildDaemons: Parameters<typeof sdk.Daemons.dynamic>[1] = async ({
   })
 
   const sandboxMount = sdk.Mounts.of().mountVolume({
-    volumeId: 'apple-sandbox',
+    volume: sdk.volumes['apple-sandbox'],
     subpath: null,
     mountpoint: '/sandbox',
     readonly: false,
@@ -116,7 +116,7 @@ const buildDaemons: Parameters<typeof sdk.Daemons.dynamic>[1] = async ({
       effects,
       { imageId: 'main' },
       sandboxMount.mountVolume({
-        volumeId: 'main',
+        volume: sdk.volumes.main,
         subpath: 'start9',
         mountpoint: '/data/start9',
         readonly: true,

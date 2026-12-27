@@ -1,3 +1,7 @@
+import { checkUploadQuota, saveBlob, serverStorageLimit } from "../quota/storage.ts";
+import { retentionMode, setRetentionHeaders } from "../quota/upload-headers.ts";
+import { isPubkeyBlocked } from "../utils/pubkeys.ts";
+import { maybeEnqueueModeration } from "../moderation/background.ts";
 /**
  * BUD-02: PUT /upload — Upload a blob
  * BUD-06: HEAD /upload — Preflight check
@@ -7,16 +11,22 @@
  *   2. Content-Length required → 411 if absent
  *   3. Content-Length > maxSize → 413 (body never read)
  *   4. MIME type allowlist check → 415
- *   5. X-SHA-256 format + auth x-tag validation
- *   6. Dedup check (hasBlob) → fast return if already stored
+ *   5. X-SHA-256 format + auth x-tag validation; banned pubkey / banned X-SHA-256 → 403
+ *   6. Dedup admission: a stored row for X-SHA-256 must match Content-Length → 409 otherwise
+ *      (body never read). Dedup bodies are hashed like any upload, so ownership of a
+ *      stored blob is granted only on proof of possession.
  *   7. Pool worker available? → 503 if pool full (body never read)
- *   8. Generate tmpPath, dispatch stream to worker (zero-copy transfer)
+ *   8. Generate tmpPath, dispatch stream to worker (zero-copy transfer), capped at the
+ *      stored size for a dedup candidate or at maxSize otherwise, and cut with 408 when
+ *      no data arrives for upload.bodyIdleTimeout
  *   9. Await { hash, size } from worker
  *  10. Verify computed hash === X-SHA-256 header (if provided) — worker also checks,
- *      but we re-verify here before committing
- *  11. Deno.rename(tmpPath → <storageDir>/<hash>.<ext>) — atomic commit, main thread
+ *      but we re-verify here before committing. Banned hash → 403
+ *  11. Under a per-hash lease, re-read the row. A stored blob's staged bytes are discarded
+ *      and its descriptor returned with 200; otherwise commit the staged bytes
+ *      (Deno.rename tmpPath → <storageDir>/<hash>.<ext>, atomic, main thread)
  *  12. db.insertBlob() — metadata write, main thread
- *  13. Return BlobDescriptor JSON
+ *  13. Return BlobDescriptor JSON (201 for a newly stored blob, 200 for a stored one)
  *
  * Worker responsibilities (upload-worker.ts):
  *   - Open tmpPath for writing
@@ -28,23 +38,23 @@ import { Hono } from "@hono/hono";
 import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
 import { ulid } from "@std/ulid";
-import { getBlob } from "../db/blobs.ts";
-import { checkUploadQuota, saveBlob, serverStorageLimit } from "../quota/storage.ts";
-import { retentionMode, setRetentionHeaders } from "../quota/upload-headers.ts";
-import { maybeEnqueueModeration } from "../moderation/service.ts";
+import { type BlobRecord, getBlob, hasBlob } from "../db/blobs.ts";
 import { requireAuth, requireXTag } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { debug } from "../middleware/debug.ts";
 import { errorResponse } from "../middleware/errors.ts";
 import type { IBlobStorage } from "../storage/interface.ts";
+import { withBlobLock } from "../storage/blob-lock.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
 import type { Config } from "../config/schema.ts";
+import type { ServerRuntime } from "../runtime.ts";
+
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
-import { byteCapGuard, drainBody } from "../utils/streams.ts";
+import { BODY_IDLE_TIMEOUT_ERROR, byteCapGuard, withBodyDeadline } from "../utils/streams.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
-import { isPubkeyBlocked } from "../utils/pubkeys.ts";
 import { getFileRule } from "../prune/rules.ts";
 import { extractDimensions } from "../optimize/dimensions.ts";
+import { BLOB_BLOCKED_REASON, isAuthPubkeyBanned, rejectBannedPubkey, rejectBlockedBlob } from "./moderation-guard.ts";
 
 /** BUD-02 Blob Descriptor */
 interface BlobDescriptor {
@@ -61,6 +71,7 @@ export function buildUploadRouter(
   db: Client,
   storage: IBlobStorage,
   config: Config,
+  runtime: ServerRuntime,
 ): Hono<{ Variables: BlossomVariables }> {
   const app = new Hono<{ Variables: BlossomVariables }>();
 
@@ -84,14 +95,20 @@ export function buildUploadRouter(
       }
     }
 
-    const preflightPubkey = ctx.get("auth")?.pubkey;
-    if (isPubkeyBlocked(preflightPubkey, config.upload.blockedPubkeys)) {
+    if (isPubkeyBlocked(ctx.get("auth")?.pubkey, config.upload.blockedPubkeys)) {
+      await ctx.req.raw.body?.cancel();
       return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
+    }
+    if (isAuthPubkeyBanned(ctx, runtime.moderation)) {
+      return rejectBannedPubkey(ctx);
     }
 
     const xSha256 = ctx.req.header("x-sha-256")?.toLowerCase() ?? null;
     if (xSha256 && !/^[0-9a-f]{64}$/.test(xSha256)) {
       return errorResponse(ctx, 400, "Invalid X-SHA-256 header format");
+    }
+    if (xSha256 && (await runtime.moderation.isHashBanned(xSha256))) {
+      return rejectBlockedBlob(ctx);
     }
     if (auth && xSha256) {
       try {
@@ -127,9 +144,10 @@ export function buildUploadRouter(
       );
     }
 
+    const preflightPubkey = ctx.get("auth")?.pubkey;
     const rule = getFileRule(
       { mimeType: xContentType, pubkey: preflightPubkey },
-      config.storage.rules,
+      runtime.rules.current(),
       config.upload.requirePubkeyInRule,
     );
     if (!rule) {
@@ -166,7 +184,7 @@ export function buildUploadRouter(
     }
 
     // If hash provided and blob already exists, signal upload can be skipped
-    if (xSha256 && (await getBlob(db, xSha256))) {
+    if (xSha256 && (await hasBlob(db, xSha256))) {
       return ctx.body(null, 200, { "X-Reason": "Blob already exists (dedup)" });
     }
 
@@ -196,20 +214,19 @@ export function buildUploadRouter(
       }
     }
 
-    const uploaderPubkey = ctx.get("auth")?.pubkey;
-    if (isPubkeyBlocked(uploaderPubkey, config.upload.blockedPubkeys)) {
-      await ctx.req.raw.body?.cancel();
-      debug(
-        debugPrefix,
-        `rejected: blocked pubkey=${uploaderPubkey?.slice(0, 8)}`,
-      );
-      return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
-    }
-
     debug(
       debugPrefix,
       `PUT /upload — pubkey=${auth?.pubkey?.slice(0, 8) ?? "anon"}`,
     );
+
+    if (isPubkeyBlocked(ctx.get("auth")?.pubkey, config.upload.blockedPubkeys)) {
+      await ctx.req.raw.body?.cancel();
+      return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
+    }
+    if (isAuthPubkeyBanned(ctx, runtime.moderation)) {
+      debug(debugPrefix, "rejected: pubkey is banned");
+      return rejectBannedPubkey(ctx);
+    }
 
     const contentLengthHeader = ctx.req.header("content-length");
     if (!contentLengthHeader) {
@@ -247,7 +264,7 @@ export function buildUploadRouter(
 
     const mimeRule = getFileRule(
       { mimeType, pubkey: auth?.pubkey },
-      config.storage.rules,
+      runtime.rules.current(),
       config.upload.requirePubkeyInRule,
     );
     if (!mimeRule) {
@@ -277,6 +294,12 @@ export function buildUploadRouter(
       return errorResponse(ctx, 400, "Invalid X-SHA-256 header format");
     }
 
+    // A declared hash with a local ban is rejected before any body bytes are read.
+    if (xSha256 && (await runtime.moderation.isHashBanned(xSha256))) {
+      debug(debugPrefix, `rejected: declared hash is banned — ${xSha256.slice(0, 8)}`);
+      return rejectBlockedBlob(ctx);
+    }
+
     // BUD-11: if the client provided X-SHA-256, validate its required x scope
     // upfront. If X-SHA-256 is absent, defer the x-tag check until after the
     // worker resolves the actual hash (step 9).
@@ -294,81 +317,40 @@ export function buildUploadRouter(
       }
     }
 
+    // A stored row for the declared hash makes this a dedup candidate. Ownership is
+    // granted only after the worker hashes the body, so a body that cannot be the
+    // blob is refused unread: a different length cannot produce the declared hash.
+    let dedupExisting: BlobRecord | null = null;
+    if (xSha256) {
+      const existing = await getBlob(db, xSha256);
+      if (existing) {
+        if (contentLength !== existing.size) {
+          await ctx.req.raw.body?.cancel();
+          debug(debugPrefix, `rejected: dedup size mismatch — ${contentLength} != ${existing.size}`);
+          return errorResponse(
+            ctx,
+            409,
+            `Hash mismatch: declared ${xSha256}, body is ${contentLength} bytes but the stored blob is ${existing.size} bytes`,
+          );
+        }
+        dedupExisting = existing;
+      }
+    }
+
     const mode = retentionMode(auth);
-    const duplicate = xSha256 ? await getBlob(db, xSha256) : null;
     if (serverStorageLimit(config) !== undefined) {
       try {
-        await checkUploadQuota(
-          db,
-          config,
-          auth?.pubkey ?? "anonymous",
-          contentLength,
-          duplicate,
-          mode,
-        );
+        await checkUploadQuota(db, config, auth?.pubkey ?? "anonymous", contentLength, dedupExisting, mode);
       } catch (err) {
-        await ctx.req.raw.body?.cancel().catch(() => {});
+        await ctx.req.raw.body?.cancel();
         throw err;
       }
     }
 
-    if (duplicate) {
-      // Drain rather than cancel while the body remains within maxSize so a
-      // successful 200 response does not reset a client that is still sending.
-      // Only reached when the client skipped the BUD-06 dedup preflight.
-      const withinLimit = await drainBody(
-        ctx.req.raw.body,
-        config.upload.maxSize,
-      );
-      if (!withinLimit) {
-        return errorResponse(
-          ctx,
-          413,
-          `File too large. Maximum allowed size is ${config.upload.maxSize} bytes`,
-        );
-      }
-      debug(
-        debugPrefix,
-        `dedup hit — returning existing blob ${duplicate.sha256.slice(0, 8)}`,
-      );
-      const saved = await saveBlob(
-        db,
-        storage,
-        config,
-        duplicate,
-        auth?.pubkey,
-        { mode },
-      );
-      const existing = saved.blob;
-      setRetentionHeaders(ctx, config, mode, saved.retention);
-      maybeEnqueueModeration(
-        db,
-        config.moderation,
-        existing,
-        auth?.pubkey ?? "anonymous",
-      );
-      const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-      const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
-      const type = existing.type ?? "application/octet-stream";
-      return ctx.json(
-        {
-          url,
-          sha256: existing.sha256,
-          size: existing.size,
-          type,
-          uploaded: existing.uploaded,
-          nip94: nip94Tags({
-            url,
-            sha256: existing.sha256,
-            size: existing.size,
-            type,
-            tags: existing.nip94,
-          }),
-        } satisfies BlobDescriptor,
-      );
-    }
-
-    const body = ctx.req.raw.body;
+    // A null body with a zero-byte dedup candidate is the whole blob (Content-Length already
+    // equals the stored size), so it is verified like any upload: as an empty stream.
+    const body = ctx.req.raw.body ??
+      (dedupExisting?.size === 0 ? new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }) : null);
     if (!body) {
       debug(debugPrefix, "rejected: empty request body");
       return errorResponse(ctx, 400, "Request body is empty");
@@ -395,8 +377,18 @@ export function buildUploadRouter(
     // Stream-side size cap: the Content-Length check above only validates
     // the DECLARED size — a client can lie and stream more. The guard errors
     // the stream the moment the cap is exceeded; the worker classifies it as
-    // BYTE_LIMIT and we map it to 413 below.
-    const cappedBody = body.pipeThrough(byteCapGuard(config.upload.maxSize));
+    // BYTE_LIMIT and we map it to 413 below. A dedup candidate is capped at the
+    // stored size: more bytes than the blob has cannot share its hash, so that
+    // case is a mismatch (409) rather than a size-limit rejection.
+    //
+    // A no-progress bound sits beside the cap: a client that stops sending must not
+    // hold its worker slot.
+    const { bodyIdleTimeout } = config.upload;
+    const stalledReason = `Request body stalled: no data received for ${bodyIdleTimeout}ms`;
+    const cappedBody = withBodyDeadline(body, {
+      idleMs: bodyIdleTimeout,
+      idleReason: stalledReason,
+    }).pipeThrough(byteCapGuard(dedupExisting ? dedupExisting.size : config.upload.maxSize));
 
     const jobPromise = pool.dispatch(
       cappedBody,
@@ -441,12 +433,20 @@ export function buildUploadRouter(
         return errorResponse(ctx, 409, msg);
       }
       if (err instanceof WorkerJobError && err.errorType === "BYTE_LIMIT") {
+        if (dedupExisting) {
+          return errorResponse(
+            ctx,
+            409,
+            `Hash mismatch: declared ${xSha256}, body exceeds the stored size of ${dedupExisting.size} bytes`,
+          );
+        }
         return errorResponse(
           ctx,
           413,
           `File too large. Maximum allowed size is ${config.upload.maxSize} bytes`,
         );
       }
+      if (msg.includes(BODY_IDLE_TIMEOUT_ERROR)) return errorResponse(ctx, 408, stalledReason);
       return errorResponse(ctx, 400, msg);
     }
 
@@ -460,9 +460,7 @@ export function buildUploadRouter(
           await storage.abortWrite(session);
         } catch (cleanupErr) {
           const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
-          console.error(
-            `${debugPrefix} failed to remove unauthorized staged upload ${session.tmpPath}: ${cleanupMsg}`,
-          );
+          console.error(`${debugPrefix} failed to remove unauthorized staged upload ${session.tmpPath}: ${cleanupMsg}`);
           throw cleanupErr;
         }
         if (err instanceof HTTPException) {
@@ -472,64 +470,70 @@ export function buildUploadRouter(
       }
     }
 
-    const blobType = mimeType !== "application/octet-stream" ? mimeType : null;
-    const dim = await extractDimensions(session.tmpPath, blobType);
-    debug(debugPrefix, `dim=${dim ?? "none"}`);
+    // Moderation: banned content is discarded before it is committed.
+    if (await runtime.moderation.isHashBanned(hash)) {
+      debug(debugPrefix, `rejected: blob is banned — ${hash.slice(0, 8)}`);
+      try {
+        await storage.abortWrite(session);
+      } catch (cleanupErr) {
+        const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        console.error(`${debugPrefix} failed to remove blocked staged upload ${session.tmpPath}: ${cleanupMsg}`);
+        throw cleanupErr;
+      }
+      return errorResponse(ctx, 403, BLOB_BLOCKED_REASON);
+    }
 
-    const now = Math.floor(Date.now() / 1000);
-    const saved = await saveBlob(
-      db,
-      storage,
-      config,
-      {
-        sha256: hash,
-        size,
-        type: blobType,
-        uploaded: now,
-        nip94: optionalNip94Tags({ dim }),
-      },
-      auth?.pubkey,
-      {
+    const blobType = mimeType !== "application/octet-stream" ? mimeType : null;
+    // One stored file per hash. The lease serializes same-hash uploads in this process: the
+    // request that finds no row commits its staged bytes and fixes the type and URL; any other
+    // discards its staged bytes and returns the stored descriptor.
+    const saved = await withBlobLock(db, hash, async () => {
+      const stored = await getBlob(db, hash);
+      const candidate = stored ??
+        {
+          sha256: hash,
+          size,
+          type: blobType,
+          uploaded: Math.floor(Date.now() / 1000),
+          nip94: optionalNip94Tags({ dim: await extractDimensions(session.tmpPath, blobType) }),
+        };
+      return await saveBlob(db, storage, config, candidate, auth?.pubkey, {
         mode,
         commit: (ext) => storage.commitWrite(session, hash, ext),
         discard: () => storage.abortWrite(session),
-      },
-    ).catch(async (err) => {
+      });
+    }).catch(async (err) => {
       await storage.abortWrite(session).catch(() => {});
       throw err;
     });
     const blobRecord = saved.blob;
+    const status = saved.existed ? 200 : 201;
     setRetentionHeaders(ctx, config, mode, saved.retention);
-    maybeEnqueueModeration(
-      db,
-      config.moderation,
-      blobRecord,
-      auth?.pubkey ?? "anonymous",
-    );
+    maybeEnqueueModeration(db, config.moderation, blobRecord, auth?.pubkey ?? "anonymous");
 
     debug(
       debugPrefix,
-      `upload complete — ${hash} (${size} bytes, ${blobRecord.type ?? "application/octet-stream"})`,
+      `upload complete — ${hash} (${blobRecord.size} bytes, ${blobRecord.type ?? "application/octet-stream"})`,
     );
     const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-    const url = getBlobUrl(hash, blobRecord.type, baseUrl);
+    const url = getBlobUrl(blobRecord.sha256, blobRecord.type, baseUrl);
     const type = blobRecord.type ?? "application/octet-stream";
     return ctx.json(
       {
         url,
-        sha256: hash,
-        size,
+        sha256: blobRecord.sha256,
+        size: blobRecord.size,
         type,
         uploaded: blobRecord.uploaded,
         nip94: nip94Tags({
           url,
-          sha256: hash,
-          size,
+          sha256: blobRecord.sha256,
+          size: blobRecord.size,
           type,
           tags: blobRecord.nip94,
         }),
       } satisfies BlobDescriptor,
-      saved.existed ? 200 : 201,
+      status,
     );
   });
 

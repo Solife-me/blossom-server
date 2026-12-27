@@ -96,7 +96,7 @@ const cursorSchema = z.tuple([z.number().int().nonnegative(), z.string().regex(H
 
 type StorageVariables = BlossomVariables & { account: string; bodyBytes?: ArrayBuffer };
 
-export function buildStoragePlansRouter(db: Client, config: Config, appleVerifier?: AppleVerifier) {
+export function buildStoragePlansRouter(db: Client, config: Config, appleVerifier?: AppleVerifier, currentRules?: () => Config["storage"]["rules"]) {
   const apple = config.storagePlans.apple;
   const app = new Hono<{ Variables: StorageVariables }>();
 
@@ -196,7 +196,7 @@ export function buildStoragePlansRouter(db: Client, config: Config, appleVerifie
       }
     }
 
-    const rows = await listStorageBlobs(db, config, ctx.var.account, limit + 1, cursor);
+    const rows = await listStorageBlobs(db, config, ctx.var.account, limit + 1, cursor, currentRules?.());
     const page = rows.slice(0, limit);
     const last = page.at(-1);
     const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);

@@ -3,6 +3,8 @@
 Blossom Server is a content-addressed blob server for the Blossom protocol. This StartOS package runs the Deno implementation from `hzrd149` with local blob
 storage on the StartOS data volume and StartOS-managed actions.
 
+This update requires StartOS 0.4.3 or newer. It keeps the existing data volume and user settings.
+
 # Access
 
 Use the addresses shown in the service Interfaces section. The Web UI interface opens the landing page. API clients use the same base URL for endpoints such as
@@ -31,6 +33,14 @@ For paid plans, create a dedicated wallet in the LNbits service on this StartOS 
 open **Storage plans** and add a named tier for each amount you want to sell, with a monthly price, a yearly price, or both. LNbits converts the USD price to
 sats at checkout. Users can buy multiple months or years in one payment. Renewing a plan adds the purchased time to any time remaining on the same plan. Use
 **Active paid subscribers** to find subscriber npubs and expiry dates, and **Complimentary grants** to give additional storage by npub.
+
+# Administration
+
+Open **Moderation** for account and blob bans. Use **Media scanner** to review quarantined files, retry a scan or approve a false positive. The scanner queue
+has moved to /admin/scanner. Use the StartOS configuration action for persistent rule changes. Automatic and manual pruning respect active storage protection.
+
+Taskify App Store subscriptions use the configured Apple credentials. The optional sandbox uses a separate HTTPS origin and a separate temporary volume.
+Disabling the sandbox clears its test data.
 
 # Storage and Backups
 
