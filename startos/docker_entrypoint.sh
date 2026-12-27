@@ -5,6 +5,9 @@ set -euo pipefail
 cd /app
 
 CONFIG="/data/start9/blossom-config.yml"
+if [[ "${1:-}" == "--apple-sandbox" ]]; then
+  CONFIG="/data/start9/blossom-apple-sandbox.yml"
+fi
 
 if [[ ! -f "${CONFIG}" ]]; then
   echo "Missing rendered StartOS config at ${CONFIG}"
@@ -13,4 +16,6 @@ if [[ ! -f "${CONFIG}" ]]; then
 fi
 
 export BLOSSOM_REQUIRE_CONFIG=1
-exec deno run -P main.ts "${CONFIG}"
+# StartOS renders this file from settings. Keep credentials out of console exports.
+export BLOSSOM_STARTOS=1
+exec deno run -P main.ts "${CONFIG}" "$@"

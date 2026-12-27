@@ -40,8 +40,12 @@
           ./deno.json
           ./deno.lock
           ./tailwind.config.js
-          ./src
+          (nixpkgs.lib.fileset.fromSource (nixpkgs.lib.cleanSourceWith {
+            src = ./src;
+            filter = path: _type: builtins.baseNameOf path != "node_modules";
+          }))
           ./public/favicon.ico
+          ./public/admin.js
         ];
       };
     in
@@ -85,7 +89,7 @@
         _system: pkgs: {
           default = pkgs.mkShell {
             packages = [
-              pkgs.deno
+              (import ./nix/deno.nix { inherit pkgs; }).deno
             ]
             ++ [ pkgs.ffmpeg ];
 

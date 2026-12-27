@@ -1,23 +1,24 @@
 import { z } from "zod";
+import { StorageRuleSchema as BaseStorageRuleSchema } from "../policy/rule-schema.ts";
+import { parseCidr } from "../policy/cidr.ts";
 
-export const StorageRuleSchema = z.object({
-  type: z
-    .string()
-    .describe(
-      'MIME type pattern to match. Supports glob wildcards: "image/*" matches all image types, "*" matches everything.',
-    ),
-  expiration: z
-    .string()
-    .describe(
-      'How long a blob may go unaccessed before being pruned. Human-readable duration: "7 days", "1 month", "24 hours".',
-    ),
-  pubkeys: z
-    .array(z.string())
-    .optional()
-    .describe(
-      "Optional list of Nostr pubkeys (hex) this rule applies to. When set, only blobs uploaded by one of these pubkeys are matched.",
-    ),
+import { normalizeNostrPubkey } from "../utils/pubkeys.ts";
+
+export { type StorageRule } from "../policy/rule-schema.ts";
+
+const NostrPubkeySchema = z.string().transform((value, ctx) => {
+  const normalized = normalizeNostrPubkey(value);
+  if (normalized === null) {
+    ctx.addIssue({
+      code: "custom",
+      message: "Expected an npub or 64-character hexadecimal Nostr pubkey",
+    });
+    return z.NEVER;
+  }
+  return normalized;
 });
+
+export const StorageRuleSchema = BaseStorageRuleSchema.extend({ pubkeys: z.array(NostrPubkeySchema).optional() });
 
 const LocalStorageSchema = z.object({
   dir: z
@@ -58,6 +59,29 @@ const S3StorageSchema = z.object({
     ),
 });
 
+const Nip05Schema = z.object({
+  refreshIntervalMs: z
+    .number()
+    .int()
+    .max(2_147_483_647, "Must be at most 2147483647 ms (~24.8 days), the largest delay setTimeout supports")
+    .refine((v) => v === 0 || v >= 60_000, {
+      message: "Must be 0 (fetch once at startup) or at least 60000 (1 minute)",
+    })
+    .default(600_000)
+    .describe(
+      "Minimum gap in milliseconds between the end of one NIP-05 refresh and the start of the next. Uses recursive setTimeout, so the next refresh begins only after the current one completes. " +
+        "0 = fetch at startup (and when a domain is added through the admin console) and never refresh. Minimum otherwise: 60 000 ms. Default: 10 minutes.",
+    ),
+  timeoutMs: z
+    .number()
+    .int()
+    .min(1000)
+    .default(5000)
+    .describe(
+      "Timeout in milliseconds for a single https://<domain>/.well-known/nostr.json fetch. A timed-out or failed fetch keeps the previously fetched pubkeys. Default: 5 seconds.",
+    ),
+});
+
 const StorageSchema = z.object({
   backend: z
     .enum(["local", "s3"])
@@ -88,6 +112,9 @@ const StorageSchema = z.object({
     .describe(
       "When true, blobs with no owners are deleted during each prune cycle, regardless of expiry rules.",
     ),
+  nip05: Nip05Schema.optional()
+    .transform((v) => v ?? Nip05Schema.parse({}))
+    .describe("NIP-05 domain allowlist refresh settings. Only used by rules that set nip05Domains."),
 });
 
 const UploadSchema = z.object({
@@ -140,6 +167,22 @@ const UploadSchema = z.object({
     .default(false)
     .describe(
       "When true, uploads are rejected unless the uploader's pubkey appears in at least one storage rule's pubkeys list. Enables closed/invite-only servers.",
+    ),
+  blockedPubkeys: z
+    .array(NostrPubkeySchema)
+    .default([])
+    .transform((pubkeys) => [...new Set(pubkeys)])
+    .describe(
+      "Nostr npubs or hex pubkeys prohibited from uploading through the upload, mirror, and media endpoints. Reads, listing, and owner deletes remain available.",
+    ),
+  bodyIdleTimeout: z
+    .number()
+    .int()
+    .min(0)
+    .max(2_147_483_647, "Must be at most 2147483647 ms (~24.8 days), the largest delay setTimeout supports")
+    .default(60_000)
+    .describe(
+      "Timeout in milliseconds without request-body data before an upload to PUT /upload or PUT /media is abandoned with 408 and its worker slot released. The timer resets on every chunk, so only a client that stops sending is cut. 0 = no timeout (not recommended). Default: 60 000 ms.",
     ),
 });
 
@@ -304,6 +347,9 @@ const VideoOptimizeSchema = z
       .describe(
         'Video codec. Must be compatible with the chosen format. mp4/mkv: "libx264" (default), "libx265". webm: "vp9" (default), "vp8".',
       ),
+    keepMetadata: z.boolean().default(false).describe(
+      "Keep source video metadata and chapters during transcoding. Encoder/container tags may still be written when false.",
+    ),
   })
   .superRefine((v, ctx) => {
     const validVideo = VIDEO_CODEC_FOR_FORMAT[v.format] as readonly string[];
@@ -333,6 +379,9 @@ const VideoOptimizeSchema = z
   });
 
 const MediaSchema = z.object({
+  optimizeByDefault: z.boolean().default(false).describe(
+    "Pre-select Optimize media on the landing uploader when media is enabled. Users can opt out; API uploads are unaffected.",
+  ),
   enabled: z
     .boolean()
     .default(false)
@@ -397,15 +446,25 @@ const MirrorSchema = z
       .min(0)
       .default(30_000)
       .describe(
-        "Timeout in milliseconds to establish the connection and receive response headers from the origin server. 0 = no timeout. Does not apply to body streaming — use bodyTimeout for that. Default: 30 000 ms.",
+        "Timeout in milliseconds to establish the connection and receive response headers from the origin server. 0 = no timeout. Does not apply to body streaming — use bodyIdleTimeout and bodyTimeout for that. Default: 30 000 ms.",
+      ),
+    bodyIdleTimeout: z
+      .number()
+      .int()
+      .min(0)
+      .max(2_147_483_647, "Must be at most 2147483647 ms (~24.8 days), the largest delay setTimeout supports")
+      .default(60_000)
+      .describe(
+        "Timeout in milliseconds without any body data from the origin server before the mirror is abandoned with 502. The timer resets on every chunk, so a slow but steady origin is never cut. 0 = no timeout (not recommended: a stalled origin then holds an upload worker slot indefinitely). Default: 60 000 ms.",
       ),
     bodyTimeout: z
       .number()
       .int()
       .min(0)
+      .max(2_147_483_647, "Must be at most 2147483647 ms (~24.8 days), the largest delay setTimeout supports")
       .default(0)
       .describe(
-        "Timeout in milliseconds for the entire body transfer from the origin server after headers have been received. 0 = no timeout (default, recommended for large blobs). Set a value only if you need a hard cap on total mirror duration.",
+        "Timeout in milliseconds for the entire body transfer from the origin server after headers have been received, however much progress it makes. 0 = no total limit (default); the transfer is still cut when no data arrives for bodyIdleTimeout ms. Set a value only if you need a hard cap on total mirror duration.",
       ),
   })
   .transform((v) => {
@@ -458,6 +517,9 @@ const LandingSchema = z.object({
   title: z.string().default("Blossom Server").describe(
     "Page title displayed in <title> and <h1> on the landing page.",
   ),
+  showStats: z.boolean().default(true).describe(
+    "Show the blob count, storage used, and 24h uploads on the landing page.",
+  ),
 });
 
 const ReportSchema = z.object({
@@ -469,12 +531,27 @@ const ReportSchema = z.object({
     ),
 });
 
+const NetworkSchema = z.object({
+  trustedProxies: z
+    .array(z.string().refine((v) => parseCidr(v) !== null, { message: "Expected an IP address or CIDR range" }))
+    .default([])
+    .describe(
+      "Reverse proxies (IPs or CIDR ranges) whose client IP header is trusted. When empty, the socket peer address is always used as the client IP.",
+    ),
+  clientIpHeader: z
+    .enum(["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "forwarded"])
+    .default("x-forwarded-for")
+    .describe(
+      "Header carrying the client IP when the request arrives from a trusted proxy. For X-Forwarded-For and Forwarded, the right-most untrusted hop is used.",
+    ),
+});
+
 const DashboardSchema = z.object({
   enabled: z
     .boolean()
     .default(false)
     .describe(
-      "Enable the admin dashboard at /admin and the admin API at /api. Protected by HTTP Basic Auth.",
+      "Enable the admin console at /admin and the management API at /admin/api. Protected by HTTP Basic Auth.",
     ),
   username: z.string().default("admin").describe(
     "HTTP Basic Auth username for the admin dashboard.",
@@ -484,18 +561,6 @@ const DashboardSchema = z.object({
     .default("")
     .describe(
       "HTTP Basic Auth password. If blank, a random password is generated on startup and logged to stdout.",
-    ),
-  lookupRelays: z
-    .array(z.string().url())
-    .default([
-      "wss://purplepag.es",
-      "wss://index.hzrd149.com",
-      "wss://indexer.coracle.social",
-    ])
-    .describe(
-      "Nostr relay URLs used to look up kind:0 profile metadata for pubkeys displayed in the admin dashboard. " +
-        "purplepag.es is a NIP-65 outbox directory; index.hzrd149.com is a broad aggregation relay. " +
-        "Set to [] to disable profile metadata lookup entirely.",
     ),
 });
 
@@ -526,6 +591,95 @@ const PruneSchema = z.object({
     ),
 });
 
+const ModerationSchema = z.object({
+  enabled: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Enable background moderation for public image and video blobs. Moderation never runs in the upload request path and never blocks an accepted upload.",
+    ),
+  scanner: z
+    .object({
+      command: z
+        .string()
+        .min(1)
+        .default("python3")
+        .describe(
+          "Executable used to scan a materialized image or extracted video frame.",
+        ),
+      args: z
+        .array(z.string())
+        .default(["scripts/nsfw_scan.py"])
+        .describe(
+          "Arguments passed to the scanner command before the file path. The scanner must print one JSON result to stdout.",
+        ),
+    })
+    .default({ command: "python3", args: ["scripts/nsfw_scan.py"] })
+    .describe(
+      "External scanner process. The repository includes scripts/nsfw_scan.py for NudeNet.",
+    ),
+  threshold: z
+    .number()
+    .min(0)
+    .max(1)
+    .default(0.8)
+    .describe(
+      "Maximum explicit-content score that will be quarantined or deleted. Higher values reduce false positives.",
+    ),
+  scanImages: z.boolean().default(true).describe(
+    "Scan blobs whose stored MIME type starts with image/.",
+  ),
+  scanVideos: z.boolean().default(true).describe(
+    "Scan representative frames from blobs whose stored MIME type starts with video/.",
+  ),
+  videoFrames: z
+    .number()
+    .int()
+    .min(1)
+    .max(30)
+    .default(3)
+    .describe(
+      "Number of evenly spaced representative frames extracted from each video.",
+    ),
+  maxScanBytes: z
+    .number()
+    .int()
+    .min(0)
+    .default(512 * 1024 * 1024)
+    .describe(
+      "Maximum public media blob size to scan. Larger blobs are marked approved with a skipped detail so background moderation does not consume unbounded disk and CPU. 0 removes the limit.",
+    ),
+  concurrency: z
+    .number()
+    .int()
+    .min(1)
+    .max(16)
+    .default(1)
+    .describe(
+      "Number of moderation jobs allowed to run at once. Keep this low because inference is CPU-intensive.",
+    ),
+  pollIntervalMs: z
+    .number()
+    .int()
+    .min(500)
+    .default(5_000)
+    .describe("Delay between moderation queue polls when no work remains."),
+  timeoutMs: z
+    .number()
+    .int()
+    .min(1_000)
+    .default(120_000)
+    .describe(
+      "Maximum runtime for one scanner process, including all frames in a video.",
+    ),
+  onFlag: z
+    .enum(["quarantine", "delete"])
+    .default("quarantine")
+    .describe(
+      'Action for matching public media. "quarantine" hides it from public GET/HEAD and leaves it visible to the admin; "delete" removes it from storage and the database.',
+    ),
+});
+
 export const DatabaseSchema = z.object({
   path: z
     .string()
@@ -545,6 +699,39 @@ export const DatabaseSchema = z.object({
 });
 
 export type DatabaseConfig = z.infer<typeof DatabaseSchema>;
+
+const StoragePlansSchema = z.object({
+  enabled: z.boolean().default(false),
+  signedRequestOrigin: z.url({ protocol: /^https$/ }).refine(
+    (value) => URL.parse(value)?.origin === value,
+    { message: "Use a canonical HTTPS origin without a path, query, or credentials" },
+  ).optional(),
+  serverLimitBytes: z.number().int().positive().optional(),
+  freeProtectedBytes: z.number().int().nonnegative().default(100_000_000),
+  freeTotalBytes: z.number().int().positive().default(500_000_000),
+  apple: z.object({
+    environment: z.enum(["Production", "Sandbox"]).default("Production"),
+    appAppleId: z.number().int().positive(),
+    planId: z.string().regex(/^(?:legacy-[1-9][0-9]{0,15}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/).optional(),
+    bytes: z.number().int().positive().optional(),
+    salesEnabled: z.boolean().default(false),
+    subscriptions: z.object({
+      groupId: z.string().regex(/^[0-9]{1,32}$/),
+      issuerId: z.uuid(),
+      keyId: z.string().regex(/^[A-Z0-9]{10}$/),
+      privateKeyPath: z.string().min(1),
+    }).optional(),
+  }).refine((apple) => (apple.planId !== undefined) === (apple.bytes !== undefined) && !!(apple.planId || apple.subscriptions), {
+    message: "Configure a pilot plan ID and bytes, subscriptions, or both",
+  }).optional(),
+  lnbits: z.object({
+    url: z.url({ protocol: /^https?$/ }),
+    invoiceKey: z.string().regex(/^[a-fA-F0-9]{32}$/),
+  }).optional(),
+}).refine((value) => value.freeProtectedBytes <= value.freeTotalBytes, {
+  path: ["freeProtectedBytes"],
+  message: "Protected storage must fit inside the total storage limit",
+});
 
 export const ConfigSchema = z
   .object({
@@ -574,9 +761,16 @@ export const ConfigSchema = z
     port: z.number().int().min(1).max(65535).default(3000).describe(
       "TCP port to listen on.",
     ),
+    metrics: z.object({
+      inventoryIntervalMs: z.number().int().min(1000).default(60000),
+      enabled: z.boolean().default(false),
+      host: z.string().min(1).default("127.0.0.1"),
+      port: z.number().int().min(1).max(65535).default(3001),
+    }).prefault({}).describe("Private Prometheus listener. Has no authentication; bind to a trusted interface."),
     storage: StorageSchema.optional()
       .transform((v) => v ?? StorageSchema.parse({}))
       .describe("Blob storage configuration."),
+    storagePlans: StoragePlansSchema.optional().transform((value) => value ?? StoragePlansSchema.parse({})),
     upload: UploadSchema.optional()
       .transform((v) => v ?? UploadSchema.parse({}))
       .describe("Upload endpoint settings (BUD-02 / BUD-06)."),
@@ -600,12 +794,42 @@ export const ConfigSchema = z
       .describe(
         "Prune loop timing settings. The prune loop deletes expired blobs according to storage.rules.",
       ),
+    network: NetworkSchema.optional()
+      .transform((v) => v ?? NetworkSchema.parse({}))
+      .describe("Client network settings: trusted reverse proxies and client IP header."),
     dashboard: DashboardSchema.optional()
       .transform((v) => v ?? DashboardSchema.parse({}))
       .describe("Admin dashboard and API settings."),
     report: ReportSchema.optional()
       .transform((v) => v ?? ReportSchema.parse({}))
       .describe("Blob report endpoint settings (BUD-09)."),
+    moderation: ModerationSchema.optional()
+      .transform((v) => v ?? ModerationSchema.parse({}))
+      .describe(
+        "Asynchronous public image/video moderation. Encrypted, application/octet-stream, and non-media blobs pass through without scanning.",
+      ),
+  })
+  .superRefine((config, ctx) => {
+    if (config.storagePlans.apple && !config.storagePlans.enabled) {
+      ctx.addIssue({ code: "custom", path: ["storagePlans", "apple"], message: "Apple purchases require storage plans" });
+    }
+    if (!config.storagePlans.enabled) return;
+    for (const route of ["upload", "mirror", "media"] as const) {
+      if (config[route].enabled && !config[route].requireAuth) {
+        ctx.addIssue({
+          code: "custom",
+          path: [route, "requireAuth"],
+          message: "Storage plans require authenticated writes",
+        });
+      }
+    }
+    if (!config.delete.requireAuth) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["delete", "requireAuth"],
+        message: "Storage plans require authenticated deletes",
+      });
+    }
   })
   .transform((raw) => {
     // Merge deprecated databasePath into the database section.
@@ -619,9 +843,10 @@ export const ConfigSchema = z
   });
 
 export type Config = z.infer<typeof ConfigSchema>;
-export type StorageRule = z.infer<typeof StorageRuleSchema>;
+export type NetworkConfig = z.infer<typeof NetworkSchema>;
 export type ReportConfig = z.infer<typeof ReportSchema>;
 export type ImageOptimizeConfig = z.infer<typeof ImageOptimizeSchema>;
 export type VideoOptimizeConfig = z.infer<typeof VideoOptimizeSchema>;
 export type ThumbnailConfig = z.infer<typeof ThumbnailSchema>;
 export type MediaConfig = z.infer<typeof MediaSchema>;
+export type ModerationConfig = z.infer<typeof ModerationSchema>;

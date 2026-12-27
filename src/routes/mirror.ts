@@ -1,34 +1,44 @@
+import { saveBlob } from "../quota/storage.ts";
+import { isPubkeyBlocked } from "../utils/pubkeys.ts";
+import { maybeEnqueueModeration } from "../moderation/background.ts";
 /**
  * BUD-04: PUT /mirror — Mirror a blob from a remote URL
  *
  * Pipeline (main thread unless noted):
  *   1.  config.mirror.enabled check → 403
- *   2.  BUD-11 auth check (t="upload") → 401/403
+ *   2.  BUD-11 auth check (t="upload") → 401/403; banned pubkey → 403
  *   3.  Parse JSON body { url } → 400
  *   4.  Validate URL scheme (http/https only) → 400
- *   5.  Pre-fetch pubkey allowlist and worker-capacity checks
+ *   5.  Pre-fetch pubkey allowlist and worker-capacity checks; requested hash
+ *       (URL path or single auth x tag) banned → 403
  *   6.  SSRF guard per fetch hop: literal-IP check (full IPv4/IPv6 incl.
  *       IPv4-mapped/NAT64/6to4/ULA/link-local) + resolve-then-validate of
  *       A/AAAA records; redirects followed manually (≤ 3 hops, re-validated
  *       each hop) → 400 on disallowed target, 502 on redirect excess
- *   7.  Outbound fetch (manual redirects) bounded by connect timeout → 502 on error/timeout
+ *   7.  Outbound fetch (manual redirects) bounded by connect timeout, aborted when the
+ *       client disconnects → 502 on error/timeout
  *   8.  Non-2xx origin response → 502
  *   9.  Content-Length > maxSize → 413 (body never streamed to worker)
  *  10.  Content-Type allowlist check → 415
- *  11.  Dispatch response.body to upload worker (zero-copy stream transfer)
- *       → null (race) → 503
+ *  11.  Dispatch response.body to upload worker (zero-copy stream transfer), bounded by
+ *       bodyIdleTimeout (no data from the origin) and bodyTimeout (whole transfer)
+ *       → null (race) → 503, a cut body → 502
  *  12.  Await { hash, size } from worker
  *  13.  BUD-11 x-tag verification (post-hash, strict):
  *         - Auth present + 0 x tags → 403 (x tag is REQUIRED for PUT /mirror)
  *         - Auth present + x tags present but none matches hash → 403
- *  14.  Dedup guard: if blob already exists, skip rename, add owner, return descriptor
+ *  13b. Downloaded hash banned → 403
+ *  14.  Dedup guard, under the hash's lease: if the blob is stored, discard the staged
+ *       bytes, grant ownership and return the stored descriptor
  *  15.  Atomic Deno.rename(tmpPath → <storageDir>/<hash>[.<ext>])
  *  16.  insertBlob() — metadata write
  *  17.  Return BlobDescriptor JSON 200
  *
  * Spam / overload protection layers:
  *   L1 — Pre-fetch pool check: no TCP connection opened when workers are full
- *   L2 — DNS/connect timeout: hung origins release worker slots
+ *   L2 — DNS/connect timeout: origins that hang before their headers release worker
+ *       slots, as does a client that disconnects; bodyIdleTimeout cuts an origin
+ *       that stops sending after its headers
  *   L3 — Content-Length gate: 413 before any body bytes flow to the worker
  *   L4 — No-queue pool policy: dispatch() → null → 503, zero accumulation
  */
@@ -38,21 +48,37 @@ import { HTTPException } from "@hono/hono/http-exception";
 import type { Client } from "@libsql/client";
 import { lookup } from "node:dns/promises";
 import { ulid } from "@std/ulid";
-import { getBlob, insertBlob, isOwner } from "../db/blobs.ts";
+
 import { requireAuth } from "../middleware/auth.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
 import { debug } from "../middleware/debug.ts";
 import { errorResponse } from "../middleware/errors.ts";
+import { withBlobLock } from "../storage/blob-lock.ts";
 import type { IBlobStorage, WriteSession } from "../storage/interface.ts";
 import { getPool, WorkerJobError } from "../workers/pool.ts";
-import { byteCapGuard } from "../utils/streams.ts";
+import { BODY_IDLE_TIMEOUT_ERROR, BODY_TOTAL_TIMEOUT_ERROR, byteCapGuard, withBodyDeadline } from "../utils/streams.ts";
 import type { Config } from "../config/schema.ts";
-import { mimeToExt } from "../utils/mime.ts";
+import type { ServerRuntime } from "../runtime.ts";
+
 import { type Nip94Tag, nip94Tags, optionalNip94Tags } from "../utils/nip94.ts";
 import { getBaseUrl, getBlobUrl } from "../utils/url.ts";
 import { getFileRule, pubkeyAllowedByRules } from "../prune/rules.ts";
 import { extractDimensions } from "../optimize/dimensions.ts";
 import { checkLiteralHost, parseIPv4, parseIPv6, validateResolvedRecords } from "../utils/ip-guard.ts";
+import { BLOB_BLOCKED_REASON, isAuthPubkeyBanned, rejectBannedPubkey, rejectBlockedBlob } from "./moderation-guard.ts";
+
+const SHA256_IN_PATH_RE = /([0-9a-f]{64})(?:\.[a-z0-9]{1,10})?\/?$/i;
+
+/**
+ * The hash a mirror request asks for, known before fetching: the hash at the end of the URL
+ * path (Blossom blob URLs), otherwise the single x tag of the auth event. Null when unknown.
+ */
+export function requestedMirrorHash(url: URL, auth: { tags: string[][] } | undefined): string | null {
+  const fromPath = SHA256_IN_PATH_RE.exec(url.pathname)?.[1]?.toLowerCase();
+  if (fromPath) return fromPath;
+  const xTags = auth?.tags.filter((t) => t[0] === "x" && /^[0-9a-f]{64}$/.test(t[1] ?? "")) ?? [];
+  return xTags.length === 1 ? xTags[0][1] : null;
+}
 
 /** BUD-02 Blob Descriptor (same shape as upload route) */
 interface BlobDescriptor {
@@ -133,20 +159,26 @@ const DEFAULT_MIRROR_NETWORK: MirrorNetwork = {
 /**
  * Single validated fetch attempt with the connect-timeout race. The timeout
  * covers both DNS validation and receipt of response headers.
+ *
+ * `requestSignal` is the client's own request signal: when it aborts (the
+ * client dropped its connection), the origin fetch is aborted with it.
  */
 async function fetchWithConnectTimeout(
   url: URL,
   connectTimeoutMs: number,
   network: MirrorNetwork,
+  requestSignal?: AbortSignal,
 ): Promise<Response> {
   const connectAbort = new AbortController();
+  // The caller's request signal is chained in: a client that drops its connection ends the origin fetch, here and for the body read later.
+  const signal = requestSignal ? AbortSignal.any([connectAbort.signal, requestSignal]) : connectAbort.signal;
   const fetchPromise = (async () => {
     const ssrfError = await checkSsrf(url.hostname, network.lookup);
     if (ssrfError) throw new MirrorFetchError(400, ssrfError);
-    if (connectAbort.signal.aborted) throw connectAbort.signal.reason;
+    if (signal.aborted) throw signal.reason;
     return await network.fetch(url.toString(), {
       redirect: "manual",
-      signal: connectAbort.signal,
+      signal,
     });
   })();
   if (connectTimeoutMs <= 0) return await fetchPromise;
@@ -170,11 +202,12 @@ async function fetchWithConnectTimeout(
   }
 }
 
-/** Fetch a mirror origin while re-validating every redirect destination. */
+/** Fetch a mirror origin while re-validating every redirect destination. `requestSignal` aborts every hop when the client disconnects. */
 export async function fetchMirrorOrigin(
   initialUrl: URL,
   connectTimeoutMs: number,
   network: MirrorNetwork = DEFAULT_MIRROR_NETWORK,
+  requestSignal?: AbortSignal,
 ): Promise<Response> {
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
@@ -182,6 +215,7 @@ export async function fetchMirrorOrigin(
       currentUrl,
       connectTimeoutMs,
       network,
+      requestSignal,
     );
     if (!REDIRECT_STATUSES.has(response.status)) return response;
 
@@ -212,6 +246,7 @@ export function buildMirrorRouter(
   db: Client,
   storage: IBlobStorage,
   config: Config,
+  runtime: ServerRuntime,
 ): Hono<{ Variables: BlossomVariables }> {
   const app = new Hono<{ Variables: BlossomVariables }>();
 
@@ -239,6 +274,15 @@ export function buildMirrorRouter(
     } else {
       // Auth is optional — capture it if present for owner registration
       auth = ctx.get("auth");
+    }
+
+    if (isPubkeyBlocked(ctx.get("auth")?.pubkey, config.upload.blockedPubkeys)) {
+      await ctx.req.raw.body?.cancel();
+      return errorResponse(ctx, 403, "Pubkey is blocked from uploading");
+    }
+    if (isAuthPubkeyBanned(ctx, runtime.moderation)) {
+      debug(debugPrefix, "rejected: pubkey is banned");
+      return rejectBannedPubkey(ctx);
     }
 
     let mirrorUrl: URL;
@@ -284,7 +328,7 @@ export function buildMirrorRouter(
     // make the server issue outbound requests it would never store for them.
     if (
       config.upload.requirePubkeyInRule &&
-      !pubkeyAllowedByRules(auth?.pubkey, config.storage.rules, true)
+      !pubkeyAllowedByRules(auth?.pubkey, runtime.rules.current(), true)
     ) {
       debug(
         debugPrefix,
@@ -295,6 +339,13 @@ export function buildMirrorRouter(
         401,
         "Pubkey not authorized by any storage rule",
       );
+    }
+
+    // Moderation: refuse a requested hash that is banned before any outbound fetch.
+    const requestedHash = requestedMirrorHash(mirrorUrl, auth);
+    if (requestedHash && (await runtime.moderation.isHashBanned(requestedHash))) {
+      debug(debugPrefix, `rejected: requested blob is blocked — ${requestedHash.slice(0, 8)} (pre-fetch)`);
+      return rejectBlockedBlob(ctx);
     }
 
     if (getPool().available === 0) {
@@ -308,7 +359,7 @@ export function buildMirrorRouter(
 
     debug(
       debugPrefix,
-      `fetching origin url=${mirrorUrl.toString()} connectTimeout=${config.mirror.connectTimeout}ms bodyTimeout=${config.mirror.bodyTimeout}ms`,
+      `fetching origin url=${mirrorUrl.toString()} connectTimeout=${config.mirror.connectTimeout}ms bodyIdleTimeout=${config.mirror.bodyIdleTimeout}ms bodyTimeout=${config.mirror.bodyTimeout}ms`,
     );
     const t0 = Date.now();
     let originResponse: Response;
@@ -316,6 +367,8 @@ export function buildMirrorRouter(
       originResponse = await fetchMirrorOrigin(
         mirrorUrl,
         config.mirror.connectTimeout,
+        DEFAULT_MIRROR_NETWORK,
+        ctx.req.raw.signal,
       );
       const t1 = Date.now();
       debug(
@@ -376,7 +429,7 @@ export function buildMirrorRouter(
 
     const mimeRule = getFileRule(
       { mimeType, pubkey: auth?.pubkey },
-      config.storage.rules,
+      runtime.rules.current(),
       config.upload.requirePubkeyInRule,
     );
     if (!mimeRule) {
@@ -413,34 +466,15 @@ export function buildMirrorRouter(
       throw err;
     }
 
-    // Apply bodyTimeout: if configured, wrap the stream with an AbortController
-    // that fires after bodyTimeout ms. This is separate from connectTimeout so
-    // that large blobs are not aborted mid-stream by the connection timeout.
-    let bodyAbortTimer: ReturnType<typeof setTimeout> | null = null;
-    let streamForWorker: ReadableStream<Uint8Array> = body;
-
-    if (config.mirror.bodyTimeout > 0) {
-      const bodyAbort = new AbortController();
-      bodyAbortTimer = setTimeout(() => {
-        // Use a plain Error rather than DOMException: DOMException loses its
-        // message when the rejection crosses a Worker isolate boundary, arriving
-        // as Error { name: "Error", message: "" }. A plain Error survives intact.
-        bodyAbort.abort(
-          new Error(
-            `Body transfer from origin exceeded ${config.mirror.bodyTimeout}ms`,
-          ),
-        );
-      }, config.mirror.bodyTimeout);
-
-      // Pipe through a PassThrough that respects the abort signal so the worker
-      // receives an errored stream if the timer fires.
-      const { readable, writable } = new TransformStream<
-        Uint8Array,
-        Uint8Array
-      >();
-      body.pipeTo(writable, { signal: bodyAbort.signal }).catch(() => {});
-      streamForWorker = readable;
-    }
+    // Bound the time the origin body may hold a worker slot. The idle bound cuts an origin that stops sending; bodyTimeout,
+    // when set, caps the whole transfer. connectTimeout stays separate so large blobs are not aborted by the connection timeout.
+    const { bodyIdleTimeout, bodyTimeout } = config.mirror;
+    const streamForWorker = withBodyDeadline(body, {
+      idleMs: bodyIdleTimeout,
+      idleReason: `Origin server did not send data within ${bodyIdleTimeout}ms`,
+      totalMs: bodyTimeout,
+      totalReason: `Body transfer from origin exceeded ${bodyTimeout}ms`,
+    });
 
     const pool = getPool();
 
@@ -464,7 +498,6 @@ export function buildMirrorRouter(
     );
     if (!jobPromise) {
       // Race: another request claimed the last worker between step 6 and now.
-      if (bodyAbortTimer) clearTimeout(bodyAbortTimer);
       await cappedStream.cancel().catch(() => {});
       await storage.abortWrite(session).catch(() => {});
       debug(
@@ -483,23 +516,24 @@ export function buildMirrorRouter(
     debug(debugPrefix, "awaiting worker result");
     try {
       ({ hash, size } = await jobPromise);
-      if (bodyAbortTimer) clearTimeout(bodyAbortTimer);
       debug(
         debugPrefix,
         `worker complete — hash=${hash.slice(0, 8)} size=${size}`,
       );
     } catch (err) {
       // Worker already deleted session.tmpPath on failure.
-      if (bodyAbortTimer) clearTimeout(bodyAbortTimer);
       await storage.abortWrite(session).catch(() => {});
-      // DOMException (e.g. TimeoutError from AbortSignal) has a non-empty
-      // .name but may have an empty .message — use name as fallback.
-      const errName = err instanceof Error ? err.name : "";
-      const errMsg = err instanceof Error ? err.message || err.name : String(err);
-      const isBodyTimeout = errName === "TimeoutError" &&
-        config.mirror.bodyTimeout > 0;
-      const msg = isBodyTimeout ? `Body transfer from origin exceeded ${config.mirror.bodyTimeout}ms` : errMsg || "Mirror failed";
-      debug(debugPrefix, `worker error — ${msg}`);
+      const errText = err instanceof Error ? err.message : String(err);
+      if (errText.includes(BODY_IDLE_TIMEOUT_ERROR) || errText.includes(BODY_TOTAL_TIMEOUT_ERROR)) {
+        const reason = errText.includes(BODY_IDLE_TIMEOUT_ERROR)
+          ? `Origin server did not send data within ${config.mirror.bodyIdleTimeout}ms`
+          : `Body transfer from origin exceeded ${config.mirror.bodyTimeout}ms`;
+        debug(debugPrefix, `worker error — ${reason}`);
+        return errorResponse(ctx, 502, reason);
+      }
+      if (ctx.req.raw.signal.aborted) debug(debugPrefix, "worker error — the client disconnected during the transfer");
+      const errMsg = errText || "Mirror failed";
+      debug(debugPrefix, `worker error — ${errMsg}`);
       if (err instanceof WorkerJobError && err.errorType === "BYTE_LIMIT") {
         return errorResponse(
           ctx,
@@ -507,7 +541,7 @@ export function buildMirrorRouter(
           `Remote blob too large. Maximum allowed size is ${config.upload.maxSize} bytes`,
         );
       }
-      return errorResponse(ctx, 502, msg);
+      return errorResponse(ctx, 502, errMsg);
     }
 
     if (auth) {
@@ -538,71 +572,35 @@ export function buildMirrorRouter(
       }
     }
 
-    const ext = mimeToExt(mimeType);
-
-    // Use one lookup for both existence and descriptor data. A separate
-    // hasBlob() check creates a race where the row can disappear after the temp
-    // file is discarded but before getBlob() returns.
-    const existing = await getBlob(db, hash);
-    if (existing) {
+    // Moderation: the downloaded content is checked again (the origin may serve other bytes).
+    if (await runtime.moderation.isHashBanned(hash)) {
       await storage.abortWrite(session).catch(() => {});
-      debug(
-        debugPrefix,
-        `dedup hit — returning existing blob ${hash.slice(0, 8)}`,
-      );
-      if (auth && !(await isOwner(db, hash, auth.pubkey))) {
-        await insertBlob(db, existing, auth.pubkey);
-      }
-      const baseUrl = getBaseUrl(ctx.req.raw, config.publicDomain);
-      const url = getBlobUrl(existing.sha256, existing.type, baseUrl);
-      const type = existing.type ?? "application/octet-stream";
-      return ctx.json(
-        {
-          url,
-          sha256: existing.sha256,
-          size: existing.size,
-          type,
-          uploaded: existing.uploaded,
-          nip94: nip94Tags({
-            url,
-            sha256: existing.sha256,
-            size: existing.size,
-            type,
-            tags: existing.nip94,
-          }),
-        } satisfies BlobDescriptor,
-      );
+      debug(debugPrefix, `rejected: blob is banned — ${hash.slice(0, 8)}`);
+      return errorResponse(ctx, 403, BLOB_BLOCKED_REASON);
     }
 
     const blobType = mimeType !== "application/octet-stream" ? mimeType : null;
     const dim = await extractDimensions(session.tmpPath, blobType);
-    debug(debugPrefix, `dim=${dim ?? "none"}`);
-
-    debug(debugPrefix, `commitWrite start hash=${hash} ext=${ext}`);
-    const t2 = Date.now();
-    try {
-      await storage.commitWrite(session, hash, ext);
-      const t3 = Date.now();
-      debug(debugPrefix, `commitWrite complete elapsed=${t3 - t2}ms`);
-    } catch (err) {
-      await storage.abortWrite(session).catch(() => {});
-      throw err;
-    }
-
-    const now = Math.floor(Date.now() / 1000);
-    const blobRecord = {
-      sha256: hash,
-      size,
-      type: blobType,
-      uploaded: now,
-      nip94: optionalNip94Tags({ dim }),
-    };
-    debug(debugPrefix, `insertBlob start hash=${hash}`);
-    const t4 = Date.now();
-    await insertBlob(db, blobRecord, auth?.pubkey ?? "anonymous");
-    const t5 = Date.now();
-    debug(debugPrefix, `insertBlob complete elapsed=${t5 - t4}ms`);
-
+    const { blob: blobRecord } = await withBlobLock(db, hash, () =>
+      saveBlob(
+        db,
+        storage,
+        config,
+        {
+          sha256: hash,
+          size,
+          type: blobType,
+          uploaded: Math.floor(Date.now() / 1000),
+          nip94: optionalNip94Tags({ dim }),
+        },
+        auth?.pubkey,
+        { commit: (ext) => storage.commitWrite(session, hash, ext), discard: () => storage.abortWrite(session) },
+      ))
+      .catch(async (err) => {
+        await storage.abortWrite(session).catch(() => {});
+        throw err;
+      });
+    maybeEnqueueModeration(db, config.moderation, blobRecord, auth?.pubkey ?? "anonymous");
     debug(
       debugPrefix,
       `mirror complete — ${hash} (${size} bytes, ${blobRecord.type ?? "application/octet-stream"})`,
@@ -616,7 +614,7 @@ export function buildMirrorRouter(
         sha256: hash,
         size,
         type,
-        uploaded: now,
+        uploaded: blobRecord.uploaded,
         nip94: nip94Tags({
           url,
           sha256: hash,

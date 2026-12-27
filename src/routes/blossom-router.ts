@@ -17,6 +17,7 @@ import { HTTPException } from "@hono/hono/http-exception";
 import type { IBlobStorage } from "../storage/interface.ts";
 import type { Config } from "../config/schema.ts";
 import type { BlossomVariables } from "../middleware/auth.ts";
+import type { ServerRuntime } from "../runtime.ts";
 
 import { buildBlobsRouter } from "./blobs.ts";
 import { buildUploadRouter } from "./upload.ts";
@@ -24,12 +25,14 @@ import { buildMirrorRouter } from "./mirror.ts";
 import { buildMediaRouter } from "./media.ts";
 import { buildDeleteRouter } from "./delete.ts";
 import { buildListRouter } from "./list.ts";
+import { StoragePolicyError } from "../quota/storage.ts";
 import { buildReportRouter } from "./report.ts";
 
 export function buildBlossomRouter(
   db: Client,
   storage: IBlobStorage,
   config: Config,
+  runtime: ServerRuntime,
 ): Hono<{ Variables: BlossomVariables }> {
   const app = new Hono<{ Variables: BlossomVariables }>();
 
@@ -37,6 +40,14 @@ export function buildBlossomRouter(
   // returned as text/plain with an X-Reason header. This only fires for routes
   // registered on this sub-app — admin and landing retain their own formats.
   app.onError((err, c) => {
+    if (err instanceof StoragePolicyError) {
+      return c.body(err.message, err.code === "server_capacity" || err.code === "upload_retry" ? 503 : 429, {
+        "X-Reason": err.message,
+        "X-Blossom-Storage-Error": err.code,
+        "Cache-Control": "private, no-store",
+        "Content-Type": "text/plain",
+      });
+    }
     if (err instanceof HTTPException) {
       const reason = err.message || "An error occurred";
       return c.body(reason, err.status, {
@@ -53,18 +64,18 @@ export function buildBlossomRouter(
 
   // BUD-09: PUT /report — mounted before blob catch-all so /report is not caught by /:sha256.
   if (config.report.enabled) {
-    app.route("/", buildReportRouter(db));
+    app.route("/", buildReportRouter(db, runtime.moderation));
   }
 
   // BUD-02 + BUD-06: PUT /upload, HEAD /upload
   // Mounted before blob catch-all so HEAD /upload is not caught by /:sha256.
-  app.route("/", buildUploadRouter(db, storage, config));
+  app.route("/", buildUploadRouter(db, storage, config, runtime));
 
   // BUD-04: PUT /mirror
-  app.route("/", buildMirrorRouter(db, storage, config));
+  app.route("/", buildMirrorRouter(db, storage, config, runtime));
 
   // BUD-05: PUT /media, HEAD /media
-  app.route("/", buildMediaRouter(db, storage, config));
+  app.route("/", buildMediaRouter(db, storage, config, runtime));
 
   // BUD-02: DELETE /:sha256
   app.route("/", buildDeleteRouter(db, storage, config));

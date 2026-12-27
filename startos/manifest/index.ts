@@ -7,12 +7,12 @@ export const manifest = setupManifest({
   id: 'blossom-server',
   title: 'Blossom Server',
   license: 'MIT',
-  packageRepo: 'https://github.com/hzrd149/blossom-server',
+  packageRepo: 'https://github.com/Solife-me/blossom-server',
   upstreamRepo: 'https://github.com/hzrd149/blossom-server',
   marketingUrl: 'https://github.com/hzrd149/blossom-server',
   donationUrl: null,
   description: { short, long },
-  volumes: ['main'],
+  volumes: ['main', 'apple-sandbox'],
   images: {
     main: {
       source: {

@@ -33,6 +33,10 @@ export class LocalStorage implements IBlobStorage {
     return ext ? join(this.dir, `${hash}.${ext}`) : join(this.dir, hash);
   }
 
+  localPath(hash: string, ext: string): string {
+    return this.blobPath(hash, ext);
+  }
+
   private tmpPath(id: string): string {
     return join(this.tmpDir, id);
   }
@@ -184,8 +188,9 @@ export class LocalStorage implements IBlobStorage {
     try {
       await Deno.remove(this.blobPath(hash, ext));
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof Deno.errors.NotFound) return false;
+      throw err;
     }
   }
 }

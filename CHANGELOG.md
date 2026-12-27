@@ -1,11 +1,185 @@
 # blossom-server
 
-## Unreleased
+## 6.5.2:0 - 2026-12-27
+
+### Minor Changes
+
+- Integrate upstream Blossom Server through 6.5.2, including the management console, upload deadlines, ownership checks, and media limits.
+- Reach Solife storage plans and the public-media scanner from the new console. The scanner review queue is now at `/admin/scanner`.
+- Update the StartOS wrapper to SDK 5.0.1. This release requires StartOS 0.4.3 or later.
 
 ### Patch Changes
 
+- Include automatic paid protection renewals alongside the Taskify sandbox and HTTPS signature fix. Respect active protection during scheduled, manual, and
+  preview pruning.
+- Restore the stylesheet and separately served action script for the storage and scanner pages.
+- Keep the storage counter triggers and existing plan data when updating the database.
+- Use Deno 2.9.9 for both StartOS architectures and the Docker and Nix builds. Install Debian CA certificates explicitly in both container images.
+
+## 6.5.0:14 - 2026-12-09
+
+### Patch Changes
+
+- Validate Taskify sandbox request signatures against its configured HTTPS origin behind an HTTP proxy.
+
+## 6.5.0:13 - 2026-12-09
+
+### Minor Changes
+
+- Run Taskify App Store sandbox checkout alongside production on StartOS with a separate HTTPS origin, isolated storage, and automatic test data cleanup.
+
+## 6.5.0:12 - 2026-12-01
+
+### Minor Changes
+
+- Automatically continue protection for previously protected uploads that fit in a renewed paid storage allowance.
+
+## 6.5.0:11 - 2026-11-30
+
+### Minor Changes
+
+- Add Taskify App Store auto-renewable storage subscriptions, with signed renewals, subscription status and grace periods, and recovery of missed notifications.
+- Poll Apple subscription status for known subscriptions, so renewals can be reconciled behind a private Sandbox endpoint.
+
+### Patch Changes
+
+- Protect authenticated uploads that fit the account's protected allocation by default when the client omits a retention preference.
+- Apply a one-time newest-first backfill that protects eligible existing uploads within each account's protected allocation.
+- Allow StartOS settings to be saved with optional Taskify App Store fields left blank.
+
+## 6.5.0:8 - 2026-11-29
+
+### Minor Changes
+
+- Add optional Taskify App Store purchases for 30 days of protected storage, with shared Lightning top-ups and support for Apple refunds and restorations.
+
+## 6.5.0:7 - 2026-11-25
+
+### Minor Changes
+
+- Buy multiple months or years of paid storage in one Lightning checkout, carry unused plan time into renewals, and view expiration in the storage API and
+  Blossom Admin.
+
+### Patch Changes
+
+- Protect blobs using paid capacity through the later of one year from protection or the plan's paid-through date.
+
+## 6.5.0:6 - 2026-11-22
+
+### Patch Changes
+
+- Open blob protection renewal 90 days before expiration and advertise the window in the storage API.
+
+## 6.5.0:5 - 2026-11-20
+
+### Minor Changes
+
+- Add opt-in per-account storage limits, renewable blob protection, and a private Nostr-authenticated storage inventory.
+- Add USD-priced monthly and yearly Lightning offers through LNbits and complimentary storage grants for individual Nostr pubkeys.
+- Add a total blob storage cap in StartOS Actions, starting at 500 GB.
+- Set the free protected and total per-account storage allowances in StartOS Actions.
+- Configure multiple named paid storage plans and view active subscribers’ Nostr public keys in Blossom Admin.
+
+- Add opt-in background moderation for public images and videos. A bundled local NudeNet scanner flags explicit nudity after the upload has completed,
+  quarantines matches from public GET/HEAD by default, and exposes review, approval, rescan, and deletion controls at `/admin/moderation`. Encrypted blobs,
+  `application/octet-stream`, and every non-image/video MIME type pass through without scanning; video moderation samples representative frames and runs
+  inference outside the upload path.
+- Add `upload.blockedPubkeys`, accepting npubs or hex pubkeys, to reject selected authenticated accounts before upload bodies, mirror origin fetches, or media
+  processing while leaving public uploads open for everyone else.
+- Add the upstream `landing.showStats` option to hide the "Server Stats" section of the landing page.
+
+### Patch Changes
+
+- Preserve the existing StartOS `/data/data` database/blob layout and stable `ui-multi`/`primary` interface identifiers during upgrades, preventing an empty
+  replacement store and keeping the public tunnel bridge port intact.
+- Make the admin dashboard responsive on phones with a compact top navigation, card-style data tables, stacked search and pagination controls, larger touch
+  targets, and mobile-friendly detail cards.
+- Integrate the upstream Docker Compose healthcheck fix so Debian-based images are probed with Deno instead of unavailable `wget`, including when the landing
+  page is disabled; contributed by [@nogringo](https://github.com/nogringo) in [#69](https://github.com/hzrd149/blossom-server/pull/69).
+- Integrate the upstream landing-page fix that disables window.nostr.js overflow injection and removes nested scrollbars.
+- Pin the container and StartOS images to Deno 2.9.8 and refuse to run on an older runtime. Deno validates TLS against the certificate roots and compromised-key
+  denylist compiled into the binary, and 2.9.8 is the first release that distrusts the eMudhra intermediates involved in the October 2026 CA-key compromise. An
+  older runtime could be intercepted on outbound TLS — mirror fetches, S3 storage endpoints, remote libSQL/Turso, and Nostr relays. Startup now fails by
+  default; `BLOSSOM_ALLOW_INSECURE_RUNTIME=1` is available only as an explicit recovery override.
+- Update Hono to 4.13.13, Sharp to 0.35.5, file-type to 21.3.4, and the local scan tool to 0.18.1 to clear current high and moderate dependency advisories.
+- Require a Node.js release containing the October 2026 security fixes (22.23.4, 24.22.1, or 26.12.1+) for StartOS packaging and enforce it with npm and nvm
+  version files.
 - Repackage the StartOS service with StartOS SDK 3.0.3, preserve existing StartOS settings during SDK-managed file updates, and restore direct upgrades from
   package version 6.2.1:0. The package now requires StartOS 0.4.0.2 or later.
+
+## 6.5.2 - 2026-12-23
+
+### Patch Changes
+
+- Keep a blob's last-access time from moving backwards when another owner re-uploads or mirrors it through `PUT /upload`, `PUT /mirror`, or `PUT /media`, so
+  `basis: accessed` retention rules no longer prune recently read blobs.
+- Require `PUT /upload` with `X-SHA-256` to send the blob's bytes before granting ownership of a stored blob, answering `409` when the body's size or hash does
+  not match, and stop granting ownership of generated thumbnails.
+- `DELETE /:sha256` no longer removes a generated media thumbnail's file while its parent blob is still stored; thumbnails are removed together with their
+  parent, as documented.
+- Store a blob's bytes once per SHA-256: re-uploading them through `PUT /upload` or `/media` with a different `Content-Type` no longer leaves a second file that
+  `DELETE`, pruning, and moderation cannot remove, answers `200` with the stored descriptor, and a reused thumbnail's `thumb` URL now carries the stored type.
+- Report the shared blobs and thumbnails that a `unique` admin user ban leaves available, with their owners, in the `POST /admin/api/bans/pubkeys` result and
+  the ban dialog, so co-owners added by any key cannot silently keep content online.
+- Delete a blob's unused generated thumbnails with admin blob deletion and user-content deletion (`DELETE /admin/api/blobs/:sha256`,
+  `DELETE /admin/api/users/:pubkey`).
+- Cut a `PUT /mirror` whose origin sends no data for `mirror.bodyIdleTimeout` (new, default 60 s) or exceeds `mirror.bodyTimeout`, end a mirror whose client
+  disconnects, and abandon a `PUT /upload` or `PUT /media` body stalled for `upload.bodyIdleTimeout` (new, default 60 s) with `408`, so none of them holds an
+  upload worker slot for as long as its connection stays open.
+- Keep a blob that was read or re-uploaded after the retention scan selected it, and stop a simultaneous `DELETE` or prune from leaving a blob record without
+  its file during `PUT /mirror` and `PUT /media`.
+
+## 6.5.1 - 2026-12-21
+
+### Patch Changes
+
+- Retain admin reports after dismissal and blob removal, with status, availability, reporter, and owner filters, profile links to filtered views, and explicit
+  cleanup for dismissed reports or missing blobs.
+- Default admin user bans to taking uniquely owned content offline, with independent keep/ban/remove and unique/all ownership controls, retained banned-file
+  cleanup in Moderation, and revalidated blob downloads so later bans block cached responses.
+- Pin the Docker runtime to Deno 2.9.9 on Debian for the V8 JSON parser security fix ([#81](https://github.com/hzrd149/blossom-server/pull/81)).
+- Allow Nix users to override the Deno runtime through the `blossom-server` package.
+
+## 6.5.0 - 2026-11-21
+
+### Minor Changes
+
+- Strip source metadata and chapters from new `/media` video transcodes unless `media.video.keepMetadata` is enabled.
+- Add `media.optimizeByDefault` to pre-select optimization in the landing uploader.
+- Add MIME-prefix filtering with `?type=` on `GET /list/:pubkey`, treating untyped uploads as `application/octet-stream`.
+- Replace `/admin` with a console featuring content previews, bulk deletion, Nostr profiles, report moderation, and global search.
+- Add an admin rule builder with upload checks and pruning controls, preserving YAML comments and hot-reloading `storage.rules`, with config export for
+  read-only files.
+- Add optional `enabled` and `note` fields to storage rules.
+- Add admin pubkey and blob bans to block uploads, mirrors, and reports from banned users and delete and prevent re-uploading banned blobs.
+- Add `nip05Domains` storage allowlists, refreshed from domain Nostr directories every `storage.nip05.refreshIntervalMs`.
+- Add storage rule `basis: uploaded` to expire blobs a fixed time after upload instead of after last access.
+- Add `network.trustedProxies` and `network.clientIpHeader` to resolve client IPs behind reverse proxies.
+- Add opt-in Prometheus `metrics` for HTTP, storage, workers, and pruning, plus a Docker Compose `monitoring` profile.
+
+### Patch Changes
+
+- Improve landing upload and mirror throughput with bounded concurrency, batched authorization, and progress preserved across uploader tabs.
+- Bound media processing resources and video subprocess execution on `/media`, `/upload`, and `/mirror` (#75).
+- Fix MIME detection hangs on malformed ASF uploads by upgrading `file-type` to v22 (GHSA-5v7r-6r5c-r473).
+- Reject fractional and unsafe BUD-11 `created_at` timestamps with HTTP 400 (#73).
+- Restore S3 `publicURL` redirects for blob downloads, including Range requests, instead of returning 404 (#68).
+- Keep blob records until storage deletion succeeds so failed prune deletions are retried (#33).
+- Reject cross-site admin mutations and throttle failed `/admin` logins per IP with exponential backoff (#74).
+- Revalidate the landing page and public assets so browsers receive updates after deployment.
+
+## 6.4.2 - 2026-11-06
+
+### Minor Changes
+
+- Add the `landing.showStats` option to hide the "Server Stats" section of the landing page; contributed by [@nogringo](https://github.com/nogringo) in
+  [#70](https://github.com/hzrd149/blossom-server/pull/70).
+
+### Patch Changes
+
+- Fix the `docker-compose.yml` health check, which always marked the container unhealthy because the image has no `wget`. It now probes with Deno and also
+  passes when the landing page is disabled; contributed by [@nogringo](https://github.com/nogringo) in [#69](https://github.com/hzrd149/blossom-server/pull/69).
+- Fix the landing page showing two nested scrollbars by disabling the window.nostr.js page overflow style injection.
 
 ## 6.4.1 - 2026-10-06
 
