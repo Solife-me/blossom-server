@@ -1,10 +1,22 @@
 # blossom-server
 
+## 6.5.0:14 - 2026-12-09
+
+### Patch Changes
+
+- Validate Taskify sandbox request signatures against its configured HTTPS origin behind an HTTP proxy.
+
 ## 6.5.0:13 - 2026-12-09
 
 ### Minor Changes
 
 - Run Taskify App Store sandbox checkout alongside production on StartOS with a separate HTTPS origin, isolated storage, and automatic test data cleanup.
+
+## 6.5.0:12 - 2026-12-01
+
+### Minor Changes
+
+- Automatically continue protection for previously protected uploads that fit in a renewed paid storage allowance.
 
 ## 6.5.0:11 - 2026-11-30
 

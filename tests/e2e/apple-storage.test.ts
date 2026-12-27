@@ -206,7 +206,7 @@ Deno.test("Taskify Apple purchases share migrated Lightning time and reconcile s
     const protect = await request(`/blobs/${blob}/protection`, buyer, undefined, "PUT");
     assertEquals(protect.status, 200);
     const { protectedUntil } = await protect.json();
-    assert(protectedUntil > baseline + 2 * TERM);
+    assertEquals(protectedUntil, baseline + 2 * TERM);
     const preflight = await app.request(ORIGIN + "/upload", {
       method: "HEAD",
       headers: {
@@ -226,7 +226,7 @@ Deno.test("Taskify Apple purchases share migrated Lightning time and reconcile s
     addNotice("second-reversal", two, NotificationTypeV2.REFUND_REVERSED, signedAt + 1);
     assertEquals((await webhook("second-reversal")).status, 200);
     assertEquals((await webhook("second-refund")).status, 200);
-    // The first purchase's refund reduces only Apple time and keeps attachment commitments.
+    // The first purchase's refund reduces Apple time and the resulting automatic coverage.
     addNotice("first-refund", one, NotificationTypeV2.REFUND, signedAt);
     addNotice("first-reversal", one, NotificationTypeV2.REFUND_REVERSED, signedAt + 1);
     assertEquals((await webhook("unsigned")).status, 400);
@@ -236,7 +236,7 @@ Deno.test("Taskify Apple purchases share migrated Lightning time and reconcile s
     assertEquals(await refunded.json(), { code: "transaction_revoked" });
     assertEquals((await summary()).paidPlans[0].paidThrough, baseline + TERM);
     const listed = await request("/blobs", buyer);
-    assertEquals((await listed.json()).blobs[0].protectedUntil, protectedUntil);
+    assertEquals((await listed.json()).blobs[0].protectedUntil, baseline + TERM);
 
     db.close();
     db = await initDb({ path });

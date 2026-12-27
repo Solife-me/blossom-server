@@ -12,6 +12,7 @@ import { initDb } from "../../src/db/client.ts";
 import { pruneStorage } from "../../src/prune/prune.ts";
 import { createOrder, getOrder, listPaidSubscribers, listTiers, reconcileOrders, refreshOrder, removeTier } from "../../src/quota/billing.ts";
 import { storageUsage } from "../../src/quota/storage.ts";
+import { buildStoragePlansRouter } from "../../src/routes/storage-plans.ts";
 import { buildApp } from "../../src/server.ts";
 import { LocalStorage } from "../../src/storage/local.ts";
 import { initPool } from "../../src/workers/pool.ts";
@@ -30,6 +31,32 @@ function authorization(key: Uint8Array, kind: number, tags: string[][], content 
   const encoded = encoder.encode(JSON.stringify(event));
   return "Nostr " + (kind === 27235 ? encodeBase64(encoded) : encodeBase64Url(encoded));
 }
+
+Deno.test("storage signatures use the configured HTTPS origin behind an HTTP proxy", async () => {
+  const dir = await Deno.makeTempDir();
+  const db = await initDb({ path: join(dir, "sandbox.db") });
+  try {
+    const origin = "https://sandbox.example.com";
+    const config = ConfigSchema.parse({
+      publicDomain: "sandbox.example.com",
+      storagePlans: { enabled: true, signedRequestOrigin: origin },
+    });
+    const router = buildStoragePlansRouter(db, config);
+    const key = generateSecretKey();
+    const catalog = (signedOrigin: string) =>
+      router.request("http://internal.example.com/", {
+        headers: {
+          Authorization: authorization(key, 27235, [["u", signedOrigin + "/"], ["method", "GET"]]),
+          "X-Forwarded-Proto": "http",
+        },
+      });
+    assertEquals((await catalog(origin)).status, 200);
+    assertEquals((await catalog("http://sandbox.example.com")).status, 401);
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test({
   name: "storage plans enforce quota, protect shared blobs, and settle admin-configured Lightning offers",
@@ -273,6 +300,13 @@ Deno.test({
         ], "write");
       const nearExpiry = NOW() + 15 * DAY;
       await setPaidThrough(nearExpiry);
+      const oldProtection = NOW() - DAY;
+      await setProtection(second, oldProtection);
+      assertEquals((await upload(second, "second", "standard")).status, 200);
+      const beforeTopUp = (await (await api(second, "GET", "/blobs")).json()).blobs;
+      assertEquals(beforeTopUp.find((blob: { sha256: string }) => blob.sha256 === sha256).protectedUntil, nearExpiry);
+      assertEquals(beforeTopUp.find((blob: { sha256: string }) => blob.sha256 === standardHash).tier, "standard");
+      assertEquals((await (await api(second, "GET", "")).json()).protected.usedBytes, 5);
       const newRequest = { ...orderRequest, quantity: 1, requestId: crypto.randomUUID() };
 
       // Active renewals are available at server capacity, while additional quota is blocked.
@@ -288,6 +322,15 @@ Deno.test({
       settled.add(renewedOrder.paymentHash);
       const month = await (await api(second, "GET", "/orders/" + renewedOrder.id)).json();
       assertEquals(month.paidThrough, nearExpiry + 30 * DAY);
+      const afterTopUp = (await (await api(second, "GET", "/blobs")).json()).blobs;
+      assertEquals(afterTopUp.find((blob: { sha256: string }) => blob.sha256 === sha256).protectedUntil, month.paidThrough);
+      const duplicateAfterTopUp = await upload(second, "first", "protected");
+      assertEquals(duplicateAfterTopUp.headers.get("X-Blossom-Protected-Until"), String(month.paidThrough));
+      const storedProtection = await db.execute({
+        sql: "SELECT protected_until FROM owners WHERE blob = ? AND pubkey = ?",
+        args: [sha256, getPublicKey(second)],
+      });
+      assertEquals(storedProtection.rows[0].protected_until, oldProtection);
 
       const yearRequest = { ...newRequest, priceUsdCents: smallYearly.priceUsdCents, interval: "year", quantity: 2, requestId: crypto.randomUUID() };
       assertEquals((await api(second, "POST", "/orders", { ...yearRequest, quantity: 6 })).status, 400);
@@ -309,7 +352,8 @@ Deno.test({
       assertEquals(extended.total.limitBytes, small.bytes + 12);
       assertEquals((await (await api(second, "GET", "/orders/" + renewedOrder.id)).json()).paidThrough, month.paidThrough);
       config.storagePlans.freeProtectedBytes = 0;
-      await setProtection(second, NOW() + DAY);
+      const fixedProtection = NOW() + DAY;
+      await setProtection(second, fixedProtection);
       assertEquals(await (await api(second, "PUT", protectionPath)).json(), { tier: "protected", protectedUntil: finalThrough });
       config.storagePlans.freeProtectedBytes = 5;
 
@@ -319,7 +363,8 @@ Deno.test({
       assertEquals(expiredPlan.paidStorage, []);
       assertEquals(expiredPlan.paidPlans[0].paidThrough, expiredAt);
       assertEquals(expiredPlan.total.limitBytes, 12);
-      assertEquals((await (await api(second, "GET", "/blobs")).json()).blobs[0].protectedUntil, finalThrough);
+      const afterExpiry = (await (await api(second, "GET", "/blobs")).json()).blobs;
+      assertEquals(afterExpiry.find((blob: { sha256: string }) => blob.sha256 === sha256).protectedUntil, fixedProtection);
       const restart = await (await api(second, "POST", "/orders", { ...newRequest, requestId: crypto.randomUUID() })).json();
       assertEquals((await admin("/plans/" + small.planId, { remove: "1" })).status, 303);
       settled.add(restart.paymentHash);
@@ -347,10 +392,15 @@ Deno.test({
 
       const old = NOW() - 14 * 86_400;
       await db.execute({ sql: "UPDATE accessed SET timestamp = ?", args: [old] });
-      await pruneStorage(db, storage, config.storage.rules, false);
+      const prune = () => pruneStorage(db, storage, config.storage.rules, false, undefined, undefined, config.storagePlans.freeProtectedBytes);
+      await prune();
       assert(await getBlob(db, sha256));
       await db.execute({ sql: "UPDATE owners SET protected_until = ? WHERE blob = ?", args: [old, sha256] });
-      await pruneStorage(db, storage, config.storage.rules, false);
+      await prune();
+      assert(await getBlob(db, sha256));
+      assertEquals(await getBlob(db, standardHash), null);
+      await db.execute({ sql: "UPDATE quota_prepaid_storage SET paid_through = ? WHERE pubkey = ?", args: [old, getPublicKey(second)] });
+      await prune();
       assertEquals(await getBlob(db, sha256), null);
 
       config.storagePlans.serverLimitBytes = 2;

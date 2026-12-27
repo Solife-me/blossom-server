@@ -114,7 +114,8 @@ export function buildStoragePlansRouter(db: Client, config: Config, appleVerifie
     ctx.header("Cache-Control", "private, no-store");
     const raw = ctx.req.raw;
     const rawUrl = new URL(raw.url);
-    const url = getBaseUrl(raw, config.publicDomain) + rawUrl.pathname + rawUrl.search;
+    const origin = config.storagePlans.signedRequestOrigin ?? getBaseUrl(raw, config.publicDomain);
+    const url = origin + rawUrl.pathname + rawUrl.search;
     let body: ArrayBuffer | undefined;
     if (raw.body) {
       try {

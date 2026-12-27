@@ -660,6 +660,10 @@ export type DatabaseConfig = z.infer<typeof DatabaseSchema>;
 
 const StoragePlansSchema = z.object({
   enabled: z.boolean().default(false),
+  signedRequestOrigin: z.url({ protocol: /^https$/ }).refine(
+    (value) => URL.parse(value)?.origin === value,
+    { message: "Use a canonical HTTPS origin without a path, query, or credentials" },
+  ).optional(),
   serverLimitBytes: z.number().int().positive().optional(),
   freeProtectedBytes: z.number().int().nonnegative().default(100_000_000),
   freeTotalBytes: z.number().int().positive().default(500_000_000),

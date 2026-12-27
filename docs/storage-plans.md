@@ -22,7 +22,13 @@ grants stay active until their original expiration. A server at its physical cap
 
 **Active paid subscribers** shows one row per Nostr account with an active purchase, its `npub`, total active paid storage, and time to its next paid expiry
 along with that timestamp in UTC. To give additional storage without payment, add a **Complimentary grant**. It stays active until an administrator removes it.
-When a grant or purchase ends, the allowance changes immediately and existing protection dates are honored. Standard storage continues to use `storage.rules`.
+When a grant or purchase ends, the allowance changes immediately and existing fixed protection dates are honored. Standard storage continues to use
+`storage.rules`.
+
+An active paid plan automatically continues protection for previously protected uploads that fit in the account's protected allowance. Paying for more time
+extends that coverage without a per-file request. When capacity is insufficient, existing fixed protection takes priority, then previously protected files are
+covered in upload order as capacity allows. Files with expired protection follow the standard inactivity rules until they have coverage again.
+
 Authenticated uploads default to protected storage when they fit the account's protected allowance. An explicit `standard` retention request remains standard.
 On the first startup after the protected-upload backfill is installed with storage plans enabled, Blossom protects eligible existing standard uploads newest
 first. Files that do not fit are skipped and the remaining allocation can be used by older files. Existing protected dates are never shortened, and the backfill
@@ -45,9 +51,9 @@ the ciphertext SHA-256, `expiration`, and a `server` tag scoped to the server ho
   protection date. Submit the PUT even if the hash already exists so the authenticated owner and protection can be registered.
 - On a policy rejection, use `X-Blossom-Storage-Error`. `protected_quota_exceeded` and `quota_exceeded` are HTTP 429. `server_capacity` and `upload_retry` are
   HTTP 503. Use `X-Reason` only as human-readable context.
-- The free and complimentary protected allowance grants up to 365 days. If protection needs capacity from a paid plan, the promised date is the later of 365
-  days and that capacity's paid-through date. An active protected blob retains the date already promised. After it expires, standard inactivity rules govern
-  cleanup.
+- The free and complimentary protected allowance grants up to 365 days. If protection needs capacity from a paid plan, the fixed protection date is the later of
+  365 days and that capacity's paid-through date. While a paid plan is active, the reported date also reflects automatic coverage through the applicable
+  paid-through date.
 
 For `/api/storage/v1` use a fresh NIP-98 kind 27235 HTTP-auth event in `Authorization: Nostr <base64>`. Sign the exact public absolute URL including the query
 string in the `u` tag and the HTTP method in the `method` tag. When sending a body, sign the SHA-256 of the exact body bytes in the `payload` tag. The server
@@ -62,14 +68,13 @@ scopes all results to the signing pubkey. Dates in this interface are Unix secon
 | `GET /api/storage/v1/orders/:id`               | The current order, with settlement checked as needed. A non-null `paidThrough` is the date granted when this order was applied. Fetch the storage summary for the plan's current expiry.                                                                                                                                                                                                                                                                                  |
 | `GET /api/storage/v1/orders`                   | `{orders}` containing up to 100 recent orders so a client can resume checkout.                                                                                                                                                                                                                                                                                                                                                                                            |
 
-For protected attachments, `protectedUntil` tells you when protection ends. Show the renewal action when the current Unix time in seconds reaches
-`protectedUntil - renewalWindowSeconds`.
+For protected attachments, `protectedUntil` is the current effective date. Refresh the inventory after checkout to get updated protection dates. For manual
+renewal, show the action when the current Unix time in seconds reaches `protectedUntil - renewalWindowSeconds`.
 
 Use `paidPlans` for the current and expired plan cards, keyed by `planId` and `bytes`. A row with a non-null `legacyOrderId` is independently expiring legacy
 capacity. Show it separately and exclude it from renewal estimates. The primary row for a plan has `legacyOrderId: null`. Match it to offers by both `planId`
 and `bytes`. Estimate a top-up expiry as `max(serverTime, currentPaidThrough) + quantity * offer.durationSeconds` using the primary row's date, or server time
-for a new plan. The date is confirmed at settlement and may change if another invoice settles first or the plan expires while checkout is open. Paid-plan
-checkout changes the allowance. Attachment protection uses its own `protectedUntil` timestamp and renewal action.
+for a new plan. The date is confirmed at settlement and may change if another invoice settles first or the plan expires while checkout is open.
 
 Group offers by `planId` and display `planName` in Taskify. Send the offer's exact interval (`month` or `year`), unit price in USD cents, and bytes. Quantity
 must be a positive integer up to the offer's `maxQuantity`. A new checkout without quantity gets `409 checkout_upgrade_required`; existing request IDs and

@@ -2,7 +2,7 @@ import type { Client, Row } from "@libsql/client";
 import { z } from "zod";
 import type { Config } from "../config/schema.ts";
 import { replayPrepaidPurchase } from "./purchase-history.ts";
-import { nowSeconds, StoragePolicyError, storedBytes, YEAR } from "./storage.ts";
+import { nowSeconds, StoragePolicyError, storedBytes, withBlobMutation, YEAR } from "./storage.ts";
 
 export const OFFER_INTERVALS = ["month", "year"] as const;
 export type OfferInterval = typeof OFFER_INTERVALS[number];
@@ -344,17 +344,18 @@ export async function refreshOrder(db: Client, config: LNbitsConfig, order: Stor
   }
   const confirmedAt = nowSeconds();
   // The event, capacity and invoice settlement commit together.
-  const results = await db.batch([
-    {
-      sql: `INSERT OR IGNORE INTO quota_purchase_events
+  const results = await withBlobMutation(db, () =>
+    db.batch([
+      {
+        sql: `INSERT OR IGNORE INTO quota_purchase_events
         (provider, purchase_id, pubkey, plan_id, bytes, plan_name, duration_seconds, confirmed_at, in_prepaid)
         SELECT 'lightning', payment_hash, pubkey, plan_id, bytes, plan_name, duration_seconds, ?, quantity IS NOT NULL
         FROM quota_orders WHERE payment_hash = ? AND paid_through IS NULL`,
-      args: [confirmedAt, order.paymentHash],
-    },
-    ...replayPrepaidPurchase("lightning", order.paymentHash),
-    {
-      sql: `UPDATE quota_orders AS o
+        args: [confirmedAt, order.paymentHash],
+      },
+      ...replayPrepaidPurchase("lightning", order.paymentHash),
+      {
+        sql: `UPDATE quota_orders AS o
         SET paid_through = CASE
           WHEN o.quantity IS NULL THEN COALESCE(o.paid_through, ? + o.duration_seconds)
           ELSE COALESCE(o.paid_through, (
@@ -363,9 +364,9 @@ export async function refreshOrder(db: Client, config: LNbitsConfig, order: Stor
           ))
         END
         WHERE o.payment_hash = ? RETURNING paid_through`,
-      args: [confirmedAt, order.paymentHash],
-    },
-  ], "write");
+        args: [confirmedAt, order.paymentHash],
+      },
+    ], "write"));
   return { ...order, paidThrough: Number(results.at(-1)!.rows[0].paid_through) };
 }
 

@@ -129,6 +129,7 @@ export async function pruneStorage(
   removeWhenNoOwners: boolean,
   batchSize = 1000,
   state = createPruneState(),
+  freeProtectedBytes?: number,
 ): Promise<PruneResult> {
   let deleted = 0;
   let errors = 0;
@@ -182,7 +183,7 @@ export async function pruneStorage(
       if (lastSeen < cutoffSeconds) {
         try {
           await withBlobMutation(db, async () => {
-            if (!(await getBlob(db, row.sha256)) || await hasActiveProtection(db, row.sha256, now)) return;
+            if (!(await getBlob(db, row.sha256)) || await hasActiveProtection(db, row.sha256, now, freeProtectedBytes)) return;
             const ext = mimeToExt(row.type);
             const thumbnails = await getMediaThumbnailsForParent(db, row.sha256);
             await deleteBlob(db, row.sha256); // FK cascade removes owners + accessed rows

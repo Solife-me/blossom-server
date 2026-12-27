@@ -271,6 +271,7 @@ export function buildAppleSandboxConfig(
     },
     storagePlans: {
       enabled: true,
+      signedRequestOrigin: sandboxOrigin.origin,
       freeProtectedBytes: primaryConfig.storagePlans.freeProtectedBytes,
       freeTotalBytes: primaryConfig.storagePlans.freeTotalBytes,
       serverLimitBytes: 1_000_000_000,
