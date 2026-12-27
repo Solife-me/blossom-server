@@ -14,7 +14,7 @@
   preview pruning.
 - Restore the stylesheet and separately served action script for the storage and scanner pages.
 - Keep the storage counter triggers and existing plan data when updating the database.
-- Use Deno 2.9.9 for both StartOS architectures and the Docker and Nix builds.
+- Use Deno 2.9.9 for both StartOS architectures and the Docker and Nix builds. Install Debian CA certificates explicitly in both container images.
 
 ## 6.5.0:14 - 2026-12-09
 

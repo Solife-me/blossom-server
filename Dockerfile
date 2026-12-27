@@ -32,7 +32,7 @@ WORKDIR /app
 # NudeNet, and ONNX Runtime are bundled so moderation is local and does not
 # depend on a cloud vision API.
 RUN apt-get update && \
-  apt-get install -y --no-install-recommends ffmpeg python3 python3-venv && \
+  apt-get install -y --no-install-recommends ca-certificates ffmpeg python3 python3-venv && \
   rm -rf /var/lib/apt/lists/*
 RUN python3 -m venv /opt/nsfw && \
   /opt/nsfw/bin/pip install --no-cache-dir nudenet==3.4.2
